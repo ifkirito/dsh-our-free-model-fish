@@ -65,12 +65,14 @@ process.env.OUR_FREE_MODEL_BASE = `http://127.0.0.1:${server.address().port}`
 
 const { FreeModelAdapter, ROUTE_MAIN } = await import('../src/adapter.js')
 const { buildCatalog } = await import('../src/catalog.js')
-const { buildComboCatalog, normalizeCombos } = await import('../src/combos.js')
+const { buildComboCatalog, normalizeCombos, comboId, comboChain } = await import('../src/combos.js')
 
 const MODELS = ['deepseek-v4-flash-free', 'mimo-v2.5-free', 'mimo-v2.6-flash-free']
 const COMBO_ID = 'combo:failover'
+const CHINESE_NAME = '\u514d\u8d39\u4f18\u5148'
 const COMBOS = normalizeCombos([
   { name: 'failover', models: ['deepseek-v4-flash-free', 'mimo-v2.5-free'], strategy: 'fallback', stickyLimit: 1 },
+  { name: CHINESE_NAME, models: ['deepseek-v4-flash-free', 'mimo-v2.5-free'] },
 ])
 const FREE_CATALOG = buildCatalog(MODELS)
 const CATALOG = [...FREE_CATALOG, ...buildComboCatalog(COMBOS, FREE_CATALOG)]
@@ -81,7 +83,7 @@ const check = async (name, fn) => {
   catch (error) { failures += 1; console.error(`FAIL  ${name} — ${error.message}`) }
 }
 
-function setup(answers) {
+function setup(answers, model = COMBO_ID) {
   const scenario = { answers, requests: [] }
   activeCase = scenario
   const turns = []
@@ -99,7 +101,7 @@ function setup(answers) {
   })
   const stream = adapter.stream({
     provider: ROUTE_MAIN,
-    model: COMBO_ID,
+    model,
     maxTokens: 4096,
     sessionId: 'combo-advance-test',
     messages: [{ role: 'user', content: [{ type: 'text', text: TASK }] }],
@@ -108,8 +110,8 @@ function setup(answers) {
   return { scenario, turns, controller, stream }
 }
 
-async function drive(answers) {
-  const run = setup(answers)
+async function drive(answers, model) {
+  const run = setup(answers, model)
   const chunks = []
   try {
     for await (const chunk of run.stream) chunks.push(chunk)
@@ -126,6 +128,159 @@ async function drive(answers) {
 
 const noThinking = chunks => chunks.every(chunk => chunk.type !== 'reasoning-delta'
   && !(chunk.type === 'block-end' && chunk.block?.type === 'reasoning'))
+
+await check('image requests skip only explicit text-only candidates, including nested tool results (#551)', async () => {
+  const members = [
+    { id: 'text', vision: false }, { id: 'unknown' }, { id: 'vision', vision: true },
+  ]
+  async function selected(content, candidates = members) {
+    const attempted = [], turns = [], chunks = []
+    const chain = { id: 'combo:images', name: 'images', combo: candidates.map(row => row.id), strategy: 'fallback' }
+    const adapter = new FreeModelAdapter({ recordTurn: row => turns.push(row) })
+    adapter.runSingle = async function * (_options, row) {
+      attempted.push(row.id)
+      yield { type: 'text-delta', text: 'OK' }
+      return { ok: true }
+    }
+    for await (const chunk of adapter.runCombo({ messages: [{ role: 'user', content }] }, chain, { settings: {}, catalog: candidates })) chunks.push(chunk)
+    return { attempted, turns, chunks }
+  }
+  for (const content of [
+    [{ type: 'image', attachment: {} }],
+    [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }],
+    [{ type: 'input_image', image_url: 'data:image/png;base64,AA==' }],
+    [{ type: 'tool_result', content: [{ type: 'image', attachment: {} }] }],
+  ]) {
+    assert.deepEqual((await selected(content)).attempted, ['unknown'], 'unknown vision remains eligible')
+    assert.deepEqual((await selected(content, [members[0], members[2]])).attempted, ['vision'])
+  }
+  for (const content of ['plain text', [{ type: 'text', text: 'image_url is only prose' }], [{ type: 'image', offloaded: true }]]) {
+    assert.deepEqual((await selected(content)).attempted, ['text'], 'text and offloaded images retain normal candidate order')
+  }
+  const empty = await selected([{ type: 'image', attachment: {} }], [members[0]])
+  assert.deepEqual(empty.attempted, [])
+  assert.equal(empty.turns[0].attempts, 0)
+  assert.match(empty.chunks[0].reason.failure.message, /no image-capable candidate/)
+  assert.equal(empty.chunks[0].reason.failure.code, 'CLIENT_ERROR')
+})
+
+await check('the real host projection retains an image until the mixed combo selects its vision member (#551)', async () => {
+  const { LlmRuntime } = await import('@deepseek-ai/dsh-llm')
+  const members = [
+    { id: 'host-text', vision: false, contextWindow: 100000, maxOutput: 1000 },
+    { id: 'host-vision', vision: true, contextWindow: 100000, maxOutput: 1000 },
+  ]
+  const [combo] = buildComboCatalog([{ id: 'combo:host-image', name: 'host images', models: members.map(row => row.id),
+    enabled: true, strategy: 'fallback', stickyLimit: 1 }], members)
+  const snapshot = { catalog: [...members, combo], settings: {}, membership: { [ROUTE_MAIN]: [combo.id] } }
+  const attempted = []
+  const adapter = new FreeModelAdapter({ state: () => snapshot })
+  adapter.runSingle = async function* (options, entry) {
+    attempted.push({ id: entry.id, messages: options.messages })
+    yield { type: 'text-delta', index: 0, text: 'OK' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+    return { ok: true }
+  }
+  const registration = { provider: { id: ROUTE_MAIN }, adapter }
+  const host = { registration: () => registration, normalizeModelInfo: (_registration, _model, result) => result,
+    resolveCallWithInfo: options => ({ config: options }), forAdapter: options => options }
+  const image = { type: 'image', attachment: { attachmentId: 'fixture', mediaType: 'image/png', bytes: 1,
+    width: 1, height: 1, url: 'data:image/png;base64,AA==' } }
+  const chunks = []
+  for await (const chunk of LlmRuntime.prototype.adapterStream.call(host, { provider: ROUTE_MAIN, model: combo.id,
+    messages: [{ id: 'host-image-message', role: 'user', content: [image] }] })) chunks.push(chunk)
+  assert.deepEqual(attempted.map(row => row.id), ['host-vision'])
+  assert.deepEqual(attempted[0].messages[0].content, [image])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+})
+
+await check('non-Latin chain names survive normalization and a JSON settings round trip (#379)', () => {
+  const names = [CHINESE_NAME, '\u5148\u514d\u8d39\u540e\u534f\u4ed8', '\u65e5\u672c\u8a9e', '\ud83d\ude80']
+  const rows = normalizeCombos(names.map(name => ({ name, models: MODELS.slice(0, 2) })))
+  assert.equal(rows.length, names.length)
+  assert.equal(new Set(rows.map(row => row.id)).size, names.length)
+  for (const [i, row] of rows.entries()) {
+    assert.equal(row.name, names[i])
+    assert.match(row.id, /^combo:[a-z0-9-]+$/)
+    assert.equal(comboId(` ${names[i]} `), row.id, 'whitespace does not change identity')
+  }
+  assert.deepEqual(normalizeCombos(JSON.parse(JSON.stringify(rows))), rows)
+  assert.equal(comboId('My Fast Chain'), 'combo:my-fast-chain', 'existing ASCII ids stay stable')
+  assert.equal(comboId('  '), '', 'an empty name still has no identity')
+})
+
+await check('mixed-lane chains retain source ids and token intersection with image-aware routing (#372/#551)', () => {
+  const members = [
+    { id: 'free-model', channel: 'free', vision: true, contextWindow: 131072, maxOutput: 16384 },
+    { id: 'open_router/google/gemma:free', channel: 'aggregate', vision: false, contextWindow: 1000000, maxOutput: 32768 },
+  ]
+  const normalized = normalizeCombos([{ name: CHINESE_NAME, models: members.map(row => row.id) }])
+  const [entry] = buildComboCatalog(normalized, members)
+  assert.equal(entry.contextWindow, 131072)
+  assert.equal(entry.maxOutput, 16384)
+  assert.equal(entry.vision, true, 'the host must retain images for the eligible vision member')
+  assert.deepEqual(entry.combo, members.map(row => row.id))
+  assert.deepEqual(comboChain(entry, members).map(row => row.id), entry.combo)
+})
+
+await check('slug collisions retain every chain even when the first hash suffix is taken (#980)', () => {
+  const names = ['My Chain', 'my-chain-f7584331', 'My-Chain', 'My-Chain']
+  const rows = normalizeCombos(names.map(name => ({ name, models: MODELS })))
+  assert.deepEqual(rows.map(row => row.name), names)
+  assert.equal(new Set(rows.map(row => row.id)).size, names.length)
+  assert.equal(rows[0].id, 'combo:my-chain')
+  assert.equal(rows[1].id, 'combo:my-chain-f7584331')
+  assert.equal(rows[2].id, 'combo:my-chain-f7584331-2')
+  assert.equal(rows[3].id, 'combo:my-chain-f7584331-3')
+  assert.deepEqual(normalizeCombos(JSON.parse(JSON.stringify(rows))), rows)
+  for (const pair of [['a!!!b', 'a b'], [`${'a'.repeat(48)}x`, `${'a'.repeat(48)}y`]]) {
+    const colliding = normalizeCombos(pair.map(name => ({ name, models: MODELS })))
+    assert.equal(colliding.length, 2)
+    assert.equal(new Set(colliding.map(row => row.id)).size, 2)
+    assert.equal(colliding[0].id, comboId(pair[0]))
+  }
+})
+
+await check('generated combo ids reserve later explicit identities and references (#980)', () => {
+  const saved = { id: 'combo:my-chain', name: 'Renamed persisted chain', models: MODELS }
+  const suffix = { id: 'combo:my-chain-f7584331', name: 'Persisted suffix', models: MODELS }
+  const rows = normalizeCombos([
+    { name: 'My-Chain', models: [...MODELS, saved.id] },
+    saved,
+    suffix,
+    { name: 'Parent', models: [saved.id, suffix.id] },
+  ])
+  assert.equal(rows.length, 4)
+  assert.equal(rows[0].id, 'combo:my-chain-f7584331-2')
+  assert.equal(rows[1].id, saved.id)
+  assert.equal(rows[2].id, suffix.id)
+  assert.ok(rows[0].models.includes(saved.id))
+  assert.deepEqual(rows[3].models, [saved.id, suffix.id])
+  assert.deepEqual(normalizeCombos(JSON.parse(JSON.stringify(rows))), rows)
+})
+
+await check('mixed Unicode chain names keep distinct identities after reload (#385)', () => {
+  const rows = normalizeCombos(['\u514d\u8d39 Pro', '\u4ed8\u8d39 Pro']
+    .map(name => ({ name, models: MODELS })))
+  assert.equal(rows.length, 2)
+  assert.deepEqual(normalizeCombos(JSON.parse(JSON.stringify(rows))), rows)
+  const saved = { id: 'combo:pro', name: '\u514d\u8d39 Pro', models: MODELS }
+  assert.equal(normalizeCombos([saved])[0].id, saved.id, 'existing persisted ids remain stable')
+})
+
+await check('a Chinese-named chain routes through the Adapter and records its own id (#379)', async () => {
+  const id = comboId(CHINESE_NAME)
+  assert.ok(CATALOG.some(row => row.id === id), 'the saved chain is advertised')
+  const run = await drive([
+    { body: sse({ choices: [{ index: 0, delta: { content: ANSWER } }] }) + sse({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n' },
+  ], id)
+  assert.equal(run.scenario.requests.length, 1)
+  assert.equal(run.scenario.requests[0].body.model, MODELS[0], 'the virtual id never reaches the provider')
+  assert.equal(run.text, ANSWER)
+  assert.equal(run.finish?.kind, 'stop')
+  assert.equal(run.turns[0].model, id)
+  assert.equal(run.turns[0].ok, true)
+})
 
 await check('thinking then an in-stream quota wall advances to the next candidate', async () => {
   const run = await drive([
@@ -180,6 +335,22 @@ await check('a refusal before any output still advances (the plain case)', async
   assert.equal(run.finish?.kind, 'stop')
   assert.ok(run.text.includes(ANSWER))
   assert.equal(run.turns[0].attempts, 2)
+})
+
+for (const [status, type, message, attempts] of [
+  [400, '', 'bad request', 2],
+  [400, '', 'maximum context length exceeded', 2],
+  [403, 'RegionError', 'not available in your country', 2],
+  [403, 'AuthorizationRequired', 'login required', 1],
+  [403, 'FreeTierError', 'free tier can only be used from within OpenCode', 1],
+]) await check(`chain refusal: ${type || message}`, async () => {
+  const run = await drive([
+    { status, body: JSON.stringify({ error: { type, message } }) },
+    { body: chatFrames(ANSWER) },
+  ])
+  assert.equal(run.scenario.requests.length, attempts)
+  assert.equal(run.finish?.kind, attempts === 2 ? 'stop' : 'error')
+  if (attempts === 2) assert.equal(run.text, ANSWER)
 })
 
 server.close()

@@ -1,14 +1,127 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import http from 'node:http'
 import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createRequire } from 'node:module'
-import { buildStandalonePackage, repositoryRoot } from './pack-standalone.mjs'
+import { pathToFileURL } from 'node:url'
+import { buildStandalonePackage, repositoryRoot, standaloneSourceFiles } from './pack-standalone.mjs'
 
 const args = process.argv.slice(2)
+if (args.length === 1 && args[0] === '--sources-only') {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm package sources with spaces '))
+  try {
+    const files = standaloneSourceFiles()
+    assert.equal(new Set(files).size, files.length)
+    assert.ok(!files.includes('src/updater.js'))
+    assert.ok(files.every(file => !/(^|\/)(?:node_modules|\.git|settings\.json|channel-credentials\.json|service\.lock|\.env)(\/|$)/.test(file)))
+    for (const file of files) {
+      const source = path.join(repositoryRoot, file)
+      assert.ok(fs.lstatSync(source).isFile(), file)
+      const target = path.join(scratch, file)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.copyFileSync(source, target)
+    }
+    fs.writeFileSync(path.join(scratch, 'package.json'), '{"private":true,"type":"module"}\n')
+    const env = { ...process.env, PATH: '', NODE_OPTIONS: '', NODE_PATH: '' }
+    const cli = path.join(scratch, 'packages/standalone/cli.mjs')
+    assert.match(execFileSync(process.execPath, [cli, '--help'], {
+      cwd: os.tmpdir(), env, encoding: 'utf8', timeout: 15000,
+    }), /--data-dir/)
+    console.log('ok 1 isolated CLI loads the complete package source graph')
+    const serviceUrl = pathToFileURL(path.join(scratch, 'packages/standalone/service.mjs')).href
+    const dataDir = path.join(scratch, 'isolated-data')
+    // Windows runs six real ACL PowerShell checks per start, twice: measured
+    // 2–5.3s/check, about 22s + 22s. Keep the child budget above that.
+    const serviceTimeoutMs = process.platform === 'win32' ? 300000 : 30000
+    const result = execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict'
+      import fs from 'node:fs'
+      import { startStandalone } from ${JSON.stringify(serviceUrl)}
+      const original = globalThis.fetch
+      const embeddingModel = 'nvidia/nemotron-3.5-embed-1b'
+      let embeddingRequests = 0
+      globalThis.fetch = (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : String(input))
+        if (url.href === 'https://embeddings.invalid/v1/embeddings') {
+          assert.equal(JSON.parse(init.body).model, embeddingModel)
+          embeddingRequests++
+          return Promise.resolve(Response.json({ data: [{ embedding: Array(2048).fill(0.25) }] }))
+        }
+        return url.hostname === '127.0.0.1' || url.hostname === 'localhost'
+          ? original(input, init) : Promise.resolve(Response.json({ data: [] }))
+      }
+      const dataDir = ${JSON.stringify(dataDir)}
+      const options = { dataDir, port: 0, refresh: false, nativeCandidate: 'auto' }
+      let service
+      try {
+        service = await startStandalone(options)
+        const health = await (await fetch(service.url + '/health')).json()
+        assert.equal(health.product, 'standalone')
+        const key = JSON.parse(fs.readFileSync(service.keyFile, 'utf8')).forwardKey
+        const assets = JSON.parse(fs.readFileSync(new URL('./web/assets.json', ${JSON.stringify(serviceUrl)}), 'utf8'))
+        for (const endpoint of ['/', ...assets.map(name => '/assets/' + name)]) {
+          const response = await fetch(service.url + endpoint)
+          assert.equal(response.status, 200, endpoint)
+          assert.ok((await response.text()).length > 0, endpoint)
+        }
+        assert.equal((await fetch(service.url + '/api/management/summary')).status, 401)
+        const response = await fetch(service.url + '/api/management/summary', { headers: { authorization: 'Bearer ' + key } })
+        assert.equal(response.status, 200)
+        assert.equal((await response.json()).channels.state, 'ready')
+        const owner = new URLSearchParams(new URL(service.managementUrl).hash.slice(1)).get('login')
+        const login = await fetch(service.url + '/api/management/session', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ bootstrapToken: owner }) })
+        assert.equal(login.status, 200)
+        const native = await fetch(service.url + '/api/management/native/rpc', {
+          method: 'POST', headers: { 'content-type': 'application/json', cookie: login.headers.get('set-cookie').split(';')[0] },
+          body: JSON.stringify({ method: 'channels.list', params: {} }),
+        })
+        assert.equal(native.status, 200)
+        assert.ok((await native.json()).channels.length > 0)
+        const settingsFile = service.keyFile
+        await service.close()
+        service = undefined
+        assert.ok(!fs.existsSync(dataDir + '/service.lock'))
+        const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
+        const provider = { enabled: true, apiKey: 'package-fixture', baseUrl: 'https://embeddings.invalid/v1' }
+        saved.aggregate = { enabled: true, providers: { nvidia_nim: provider } }
+        fs.writeFileSync(settingsFile, JSON.stringify(saved))
+        const nvidiaAccess = () => ({ available: true, mode: 'worker', authorized: true, starred: true, checkedAt: Date.now() })
+        service = await startStandalone({ ...options, nvidiaAccess })
+        assert.equal(JSON.parse(fs.readFileSync(service.keyFile, 'utf8')).forwardKey, key)
+        console.log('ok 2 isolated service starts, serves every UI chunk and locked native channels, enforces auth and restarts with its key')
+        const embed = () => fetch(service.url + '/v1/embeddings', {
+          method: 'POST', headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'nvidia_nim/' + embeddingModel, input: 'fixture' }),
+        })
+        // Exercise a transient file failure only in this isolated package, then retry without a restart.
+        const table = new URL('../../src/providers/nvidia-capabilities.json', ${JSON.stringify(serviceUrl)})
+        const hidden = new URL('nvidia-capabilities.hidden', table)
+        fs.renameSync(table, hidden)
+        try {
+          const missing = await embed()
+          assert.equal(missing.status, 400)
+          await missing.text()
+          assert.equal(embeddingRequests, 0)
+        } finally { fs.renameSync(hidden, table) }
+        const embedded = await embed()
+        assert.equal(embedded.status, 200)
+        assert.equal((await embedded.json()).data[0].embedding.length, 2048)
+        assert.equal(embeddingRequests, 1)
+        console.log('ok 3 isolated package recovers after a capability read failure and serves a verified embedding')
+      } finally { await service?.close() }
+    `], { cwd: os.tmpdir(), env, encoding: 'utf8', timeout: serviceTimeoutMs })
+    process.stdout.write(result)
+    console.log(`Source package verification passed: ${files.length} files; ZIP/runtime/permissions require macOS --package verification`)
+  } finally {
+    assert.equal(path.dirname(scratch), path.resolve(os.tmpdir()))
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+  process.exit(0)
+}
 assert.equal(args.length, 2, 'usage: node scripts/standalone-package-test.mjs --package dist/<directory>')
 assert.equal(args[0], '--package')
 const source = path.resolve(args[1])
@@ -34,7 +147,7 @@ let generations = 0
 const fixture = http.createServer((req, res) => {
   req.resume()
   req.on('end', () => {
-    if (req.url === '/zen/v1/models') {
+    if (req.url === '/inference/v1/models') {
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ data: [{ id: model }] }))
     } else if (req.url.endsWith('/chat/completions')) {
@@ -69,7 +182,7 @@ fs.writeFileSync(path.join(dshDir, 'sentinel.txt'), 'unchanged')
 const env = {
   ...process.env,
   PATH: '/usr/bin:/bin',
-  NODE_OPTIONS: `--import "${preload}"`,
+  NODE_OPTIONS: `--import "${pathToFileURL(preload).href}"`,
   OFM_TEST_UPSTREAM: upstream,
   OUR_FREE_MODEL_BASE: upstream,
   OUR_FREE_MODEL_KILO_BASE: upstream,
@@ -148,6 +261,7 @@ try {
     assert.ok(paths.every(file => !/(^|\/)(?:node_modules|\.git|\.aoci|settings\.json|channel-credentials\.json|service\.lock|\.env)(\/|$)/.test(file)))
     for (const unwanted of ['index.js', 'client.js', 'src/updater.js', 'src/reload.js', 'feed/manifest.json']) assert.ok(!paths.includes(unwanted))
     assert.ok(paths.includes('vendor/channel-pack/qoder-auth-wasm.wasm'))
+    assert.ok(paths.includes('src/providers/nvidia-capabilities.json'))
     assert.ok(paths.includes('runtime/LICENSE'))
     assert.ok(paths.includes('THIRD_PARTY_NOTICES.txt'))
   })
@@ -173,7 +287,8 @@ try {
   const key = JSON.parse(fs.readFileSync(path.join(dataDir, 'settings.json'), 'utf8')).forwardKey
   const authorization = { authorization: `Bearer ${key}` }
   await check('all page assets load locally; unauthenticated model and management access fails', async () => {
-    for (const file of ['/', '/assets/app.js', '/assets/app.css', '/assets/channels.js', '/assets/channels.css']) {
+    const assets = JSON.parse(fs.readFileSync(path.join(root, 'packages/standalone/web/assets.json'), 'utf8'))
+    for (const file of ['/', ...assets.map(name => `/assets/${name}`)]) {
       const response = await request(service.url, file)
       assert.equal(response.status, 200, file)
       assert.ok(!(await response.text()).includes(key))
@@ -211,10 +326,10 @@ try {
       const errors = []
       page.on('pageerror', error => errors.push(error.message))
       await page.goto(service.managementUrl)
-      await page.locator('#app').waitFor({ state: 'visible' })
-      await page.locator('[data-page="channels"]').click()
-      await page.locator('#page-channel').waitFor({ state: 'visible' })
-      await page.getByText('CodeArts', { exact: false }).first().waitFor()
+      await page.getByTestId('overview-ready').waitFor()
+      await page.locator('.console-nav-item').filter({ hasText: '免费账号渠道' }).click()
+      await page.getByLabel('搜索渠道').waitFor()
+      await page.getByText('LobsterAI', { exact: false }).first().waitFor()
       await page.screenshot({ path: `${source}.smoke.png`, fullPage: true })
       assert.deepEqual(errors, [])
       await browser.close()

@@ -35,10 +35,23 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { createRequire } from 'node:module'
 import { execSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { callRoute, chatFrames, fakeContext, freePort, stubUpstream, until } from './lib/fake-kernel.mjs'
+
+/* Closing a browser context can cut a keep-alive socket under an in-flight
+   loopback request (seen as a bare ECONNRESET "socket hang up" on a
+   ClientRequest with nobody left listening). Callers that do listen still hear
+   their own 'error'; the fallback only stops the stray one from killing the
+   whole run between batches. */
+const rawRequest = http.request.bind(http)
+http.request = (...args) => {
+  const request = rawRequest(...args)
+  request.once('error', () => {})
+  return request
+}
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const OUT_DIR = path.join(ROOT, '.verify', 'ui-preview')
@@ -56,7 +69,7 @@ const BIG_DIFF = [
   '',
 ].join('\n')
 
-const TABS = ['free', 'eac', 'channels', 'aggregate', 'saver', 'routing', 'ledger', 'logs', 'gateway']
+const TABS = ['free', 'eac', 'channels', 'aggregate', 'workspace', 'extensions', 'saver', 'routing', 'ledger', 'logs', 'gateway', 'upgrade', 'picks', 'feedback']
 
 // ── module resolution ────────────────────────────────────────────────────────
 /**
@@ -153,6 +166,24 @@ say(`free lane stub at ${freeLane.base}`)
 // aggregate lane that pings it must not reach the internet from a preview run. A
 // local listing stands in, which also makes 「测试」 and 「发现模型」 safe to click.
 const aggregateRequests = []
+const headroomServer = http.createServer((req, res) => {
+  const chunks = []
+  req.on('data', row => chunks.push(row))
+  req.on('end', () => {
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { /* scripted */ }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      messages: (body.messages ?? []).map(message => ({ ...message, content: `${message.content ?? ''} [headroom]` })),
+      stats: { tokens_before: 1800, tokens_after: 700, tokens_saved: 1100 },
+    }))
+  })
+})
+await new Promise(resolve => headroomServer.listen(0, '127.0.0.1', resolve))
+headroomServer.unref()
+const headroomBase = `http://127.0.0.1:${headroomServer.address().port}`
+say(`headroom stub at ${headroomBase}`)
+
 const aggregateServer = http.createServer((req, res) => {
   const url = String(req.url ?? '')
   if (req.method === 'GET' && url.endsWith('/models')) {
@@ -211,7 +242,12 @@ fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({
   forward: { enabled: true, host: '127.0.0.1', port: forwardPort, lan: { enabled: false, port: 0 } },
   // Both savers on, at levels that are not the shipped default ('off' for the
   // prompt families) — the segmented picker has to show a real selection.
-  tokenSaver: { enabled: true, rtk: true, prompts: { caveman: 'wenyan', ponytail: 'lite' } },
+  tokenSaver: {
+    enabled: true,
+    rtk: true,
+    prompts: { caveman: 'wenyan', ponytail: 'lite' },
+    headroom: { enabled: true, url: headroomBase, compressUserMessages: false, timeoutMs: 4000 },
+  },
   aggregate: {
     enabled: true,
     providers: {
@@ -268,6 +304,112 @@ fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({
     },
   ],
 }, null, 2))
+
+// The recommendation page asks GitHub for star counts. Point that at a local
+// stub, for the same reason the feed is pointed at one: a screenshot run reads
+// nothing from the internet, and the page still gets numbers to render.
+const pickStub = http.createServer((req, res) => {
+  const repo = String(req.url ?? '').replace(/^\/repos\//, '')
+  const counts = {
+    'Ebony-Vinyl/EAC-Desktop': { stargazers_count: 2036, forks_count: 74, pushed_at: new Date(Date.now() - 2 * 86_400_000).toISOString() },
+    'Ebony-Vinyl/EAC-Pack': { stargazers_count: 47, forks_count: 1, pushed_at: new Date(Date.now() - 7 * 86_400_000).toISOString() },
+  }
+  res.writeHead(counts[repo] === undefined ? 404 : 200, { 'content-type': 'application/json' })
+  res.end(JSON.stringify(counts[repo] ?? { message: 'Not Found' }))
+})
+await new Promise(resolve => pickStub.listen(0, '127.0.0.1', resolve))
+pickStub.unref()
+process.env.OFM_PICKS_API_BASE = `http://127.0.0.1:${pickStub.address().port}`
+say(`pick-stats stub at ${process.env.OFM_PICKS_API_BASE}`)
+
+// The extension marketplace gets the same treatment as the feed and the picks:
+// a loopback registry built from the sibling `ofm-extensions` checkout, so the
+// screenshots and the install flow render against the real packages while the
+// run still reads nothing from the internet. Entries are re-signed with an
+// ephemeral key (the runtime pins its public half) and each `main.url` points at
+// this server; digests come from the local files, so an install verifies. The
+// fake-kernel import has already pinned a dead port by the time this runs, so
+// when the sibling checkout exists the fixture replaces that pin outright.
+const extensionRepo = path.join(ROOT, '..', 'ofm-extensions')
+const extensionRegistryPath = path.join(extensionRepo, 'registry.json')
+if (fs.existsSync(extensionRegistryPath)) {
+  const { stableStringify } = await import('../src/updater.js')
+  const registryPayload = JSON.parse(fs.readFileSync(extensionRegistryPath, 'utf8'))
+  const extensionPackages = new Map()
+  let fixtureUsable = Array.isArray(registryPayload.plugins) && registryPayload.plugins.length > 0
+  for (const entry of registryPayload.plugins ?? []) {
+    const sourcePath = path.join(extensionRepo, 'packages', entry.id, 'main.mjs')
+    if (!fs.existsSync(sourcePath)) { fixtureUsable = false; break }
+    const source = fs.readFileSync(sourcePath, 'utf8')
+    extensionPackages.set(entry.id, source)
+    entry.main = {
+      url: '', // the port is known only once the server listens; patched below
+      size: Buffer.byteLength(source),
+      sha256: crypto.createHash('sha256').update(source).digest('hex'),
+    }
+    // Covers ride the same rewrite: the registry's signed digest is checked
+    // against the local file, and the URL moves to this server.
+    if (entry.cover !== null && typeof entry.cover === 'object') {
+      const coverName = entry.cover.url.split('/').pop().split('?')[0]
+      const coverPath = path.join(extensionRepo, 'packages', entry.id, coverName)
+      if (fs.existsSync(coverPath)) {
+        const bytes = fs.readFileSync(coverPath)
+        extensionPackages.set(`${entry.id}/${coverName}`, bytes)
+        entry.cover = {
+          url: '', // patched below
+          size: bytes.length,
+          sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+        }
+        entry.coverName = coverName
+      } else delete entry.cover
+    }
+  }
+  if (fixtureUsable) {
+    const extensionBase = `http://127.0.0.1:${await freePort()}`
+    for (const entry of registryPayload.plugins) {
+      entry.main.url = `${extensionBase}/packages/${entry.id}/main.mjs`
+      if (entry.cover !== undefined) {
+        entry.cover.url = `${extensionBase}/packages/${entry.id}/${entry.coverName}`
+      }
+      delete entry.coverName
+    }
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519')
+    const extensionSignature = crypto.sign(null, Buffer.from(stableStringify(registryPayload)), privateKey)
+      .toString('base64')
+    const extensionServer = http.createServer((req, res) => {
+      const url = new URL(String(req.url ?? ''), 'http://x')
+      if (url.pathname === '/registry.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(registryPayload))
+        return
+      }
+      if (url.pathname === '/registry.sig') {
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end(extensionSignature)
+        return
+      }
+      const match = /\/packages\/([\w-]+)\/main\.mjs/.exec(url.pathname)
+      if (match !== null && extensionPackages.has(match[1])) {
+        res.writeHead(200, { 'content-type': 'text/javascript' })
+        res.end(extensionPackages.get(match[1]))
+        return
+      }
+      const coverMatch = /\/packages\/([\w-]+)\/([\w.-]+)$/.exec(url.pathname)
+      if (coverMatch !== null && extensionPackages.has(`${coverMatch[1]}/${coverMatch[2]}`)) {
+        const bytes = extensionPackages.get(`${coverMatch[1]}/${coverMatch[2]}`)
+        res.writeHead(200, { 'content-type': coverMatch[2].endsWith('.svg') ? 'image/svg+xml' : 'application/octet-stream' })
+        res.end(bytes)
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise(resolve => extensionServer.listen(new URL(extensionBase).port, '127.0.0.1', resolve))
+    extensionServer.unref()
+    process.env.OFM_EXTENSIONS_REGISTRY = `${extensionBase}/registry.json`
+    process.env.OFM_EXTENSIONS_PUBLIC_KEY = publicKey.export({ format: 'der', type: 'spki' }).toString('base64')
+    say(`extension registry fixture at ${process.env.OFM_EXTENSIONS_REGISTRY} (${registryPayload.plugins.length} entries)`)
+  }
+}
 
 const { apply, inject } = await import(pathToFileURL(path.join(ROOT, 'index.js')).href)
 const routes = []
@@ -360,7 +502,7 @@ function bundleReact() {
     parts.push('\n};')
   }
   parts.push('function __r(id){if(__m[id]===undefined)throw new Error("the preview react bundle has no module \\""+id+"\\"");if(__c[id])return __c[id].exports;var m={exports:{}};__c[id]=m;__m[id].call(m.exports,m,m.exports,__r,{env:{NODE_ENV:"production"}},globalThis);return m.exports}')
-  parts.push('window.__previewReact=__r("react");window.__previewReactDOMClient=__r("react-dom/client");')
+  parts.push('window.__previewReact=__r("react");window.__previewReactDOMClient=__r("react-dom/client");window.__previewReactDOM=__r("react-dom");')
   parts.push('})();')
   return parts.join('\n')
 }
@@ -488,15 +630,53 @@ async function shoot({ variant, width, height, scale, dark = false, locale = 'zh
     say(`#root holds: ${diagnostic.root.slice(0, 500) || '(nothing)'}`)
     throw error
   }
-  const labels = await page.$$eval('.ofm_tabs .ofm_tab', nodes => nodes.map(node => node.textContent.replace(/\s+/g, ' ').trim()))
-  if (labels.length !== TABS.length) problems.push(`${variant}: the tab strip has ${labels.length} tabs, expected ${TABS.length} (${labels.join(' | ')})`)
+
+  // The first visit opens the disclaimer dialog over the whole page, so every
+  // click below lands on the scrim and times out — the harness then reports
+  // "could not be driven" for all fourteen tabs while the page is perfectly
+  // fine. Photograph a returning user: acknowledge once (the ack persists in
+  // the plugin's settings, so the later variants see no dialog at all) and wait
+  // for the scrim to leave the DOM before clicking anything.
+  const dialog = page.locator('.ofm_disclaimer')
+  try {
+    await dialog.first().waitFor({ state: 'visible', timeout: 5000 })
+  } catch { /* no dialog: a previous variant already acknowledged it */ }
+  if (await dialog.count() > 0) {
+    try {
+      await page.locator('.ofm_disclaimer .ofm_btn.primary').first().click({ timeout: 15000 })
+      await dialog.first().waitFor({ state: 'detached', timeout: 15000 })
+    } catch (error) {
+      problems.push(`${variant}: the first-visit disclaimer could not be dismissed — ${String(error?.message ?? error).split('\n')[0]}`)
+    }
+  }
+
+  // The page strip lists one group at a time, so every tab is counted by walking
+  // the five groups rather than by reading the strip once. This has to run after
+  // the first-visit dialog is gone: clicking the groups under the scrim times out.
+  const labels = []
+  for (const index of [0, 1, 2, 3, 4]) {
+    await page.locator('.ofm_navgroup').nth(index).click()
+    for (const text of await page.locator('.ofm_tabs .ofm_tab').allTextContents()) {
+      const clean = text.replace(/\s+/g, ' ').trim()
+      if (!labels.includes(clean)) labels.push(clean)
+    }
+  }
+  await page.locator('.ofm_navgroup').first().click()
+  if (labels.length !== TABS.length) problems.push(`${variant}: the navigation reaches ${labels.length} pages, expected ${TABS.length} (${labels.join(' | ')})`)
 
   for (const entry of shots) {
     // One shot failing (a control that never appeared, a selector that matches
     // nothing) must not cost the rest of the run its screenshots.
     try {
       if (entry.tab !== undefined) {
-        await page.click(`.ofm_tabs .ofm_tab >> nth=${TABS.indexOf(entry.tab)}`)
+        // A page lives under its group: open the group first, then the page.
+        const group = await page.evaluate(id => {
+          const groups = [...document.querySelectorAll('.ofm_navgroup')]
+          const index = groups.findIndex(node => node.dataset.pages?.split(',').includes(id))
+          return index
+        }, entry.tab)
+        if (group >= 0) await page.locator('.ofm_navgroup').nth(group).click()
+        await page.click(`#ofm-tab-${entry.tab}`)
         await waitForSettled(page)
       }
       if (entry.before !== undefined) {
@@ -508,12 +688,17 @@ async function shoot({ variant, width, height, scale, dark = false, locale = 'zh
       await page.waitForTimeout(900)
     } catch (error) {
       problems.push(`${variant}/${entry.file}: the shot could not be driven — ${String(error?.message ?? error).split('\n')[0]}`)
-      say(`[${variant}] ${entry.tab ?? entry.label} — could not be driven: ${String(error?.message ?? error).split('\n')[0]}`)
+      say(`[${variant}] ${entry.tab ?? entry.label} — could not be driven: ${String(error?.message ?? error).split('\n')[0]}; page errors: ${(pageErrors || []).join(' || ').slice(0, 500) || '(none)'}`)
       continue
     }
     const measured = await measure(page)
     if (entry.selector === undefined) await page.screenshot({ path: path.join(OUT_DIR, entry.file), fullPage: true })
     else await page.locator(entry.selector).first().screenshot({ path: path.join(OUT_DIR, entry.file) })
+    // A shot that opened an overlay leaves it open; the next shot's tab click
+    // would otherwise land on the scrim and time out.
+    try { if (entry.after !== undefined) await entry.after(page) } catch (error) {
+      problems.push(`${variant}/${entry.file}: the after-hook failed — ${String(error?.message ?? error).split('\n')[0]}`)
+    }
     const line = {
       variant, file: entry.file, tab: entry.tab ?? entry.label ?? '—',
       crashed: measured.crashed, pageChars: measured.pageChars, rootChars: measured.rootChars,
@@ -677,7 +862,7 @@ function printLine(line) {  const parts = [
   if (line.crashed) say(`        crash: ${line.crashText}`)
 }
 
-// The nine tabs, in tab order, at a desktop width.
+// The eleven tabs, in tab order, at a desktop width.
 const numbered = TABS.map((tab, index) => ({ tab, file: `${String(index + 1).padStart(2, '0')}-${tab}.png` }))
 const labels = await shoot({ variant: 'wide', width: 1280, height: 900, scale: 1, shots: numbered })
 say(`tab strip: ${labels.join(' | ')}`)
@@ -692,6 +877,7 @@ await shoot({
     { tab: 'saver', file: 'saver-narrow.png' },
     { tab: 'routing', file: 'routing-narrow.png' },
     { tab: 'gateway', file: 'gateway-narrow.png' },
+    { tab: 'extensions', file: 'extensions-narrow.png' },
   ],
 })
 
@@ -714,6 +900,33 @@ await shoot({
         await page.getByRole('button', { name: '添加成员', exact: true }).first().click()
       },
     },
+    {
+      tab: 'extensions', label: 'extensions+detail', file: 'extensions-detail.png',
+      before: async page => { await page.getByRole('button', { name: '详情', exact: true }).first().click() },
+      after: async page => { await page.keyboard.press('Escape') },
+    },
+    {
+      // The enhancement detail: the declared hooks render as chips.
+      tab: 'extensions', label: 'extensions+detail+hooks', file: 'extensions-detail-hooks.png',
+      before: async page => {
+        await page.locator('[data-ofm-extension-id=model-filter] [aria-haspopup=dialog]').click()
+      },
+      after: async page => { await page.keyboard.press('Escape') },
+    },
+    {
+      // The lane-takeover badge, in the drawer that decides the install.
+      tab: 'extensions', label: 'extensions+detail+replaces', file: 'extensions-detail-kilo.png',
+      before: async page => {
+        await page.locator('[data-ofm-extension-id=kilo-free] [aria-haspopup=dialog]').click()
+      },
+      after: async page => { await page.keyboard.press('Escape') },
+    },
+    {
+      // Tag browsing last: it filters the grid, and the state would linger into
+      // any shot that follows it on this tab.
+      tab: 'extensions', label: 'extensions+tagfilter', file: 'extensions-tagfilter.png',
+      before: async page => { await page.locator('.ofm_tagbtn').first().click() },
+    },
   ],
 })
 
@@ -723,6 +936,7 @@ await shoot({
   shots: [
     { tab: 'aggregate', label: 'aggregate cards', file: 'aggregate-cards.png', selector: '.ofm_sec >> nth=0' },
     { tab: 'saver', label: 'saver prompt savers', file: 'saver-savers.png', selector: '.ofm_sec >> nth=1' },
+    { tab: 'saver', label: 'saver headroom', file: 'saver-headroom.png', selector: '.ofm_sec >> nth=3' },
     { tab: 'routing', label: 'routing chains', file: 'routing-cards.png', selector: '.ofm_sec >> nth=0' },
     { tab: 'gateway', label: 'gateway clients', file: 'gateway-clients.png', selector: '.ofm_sec >> nth=2' },
   ],
@@ -738,6 +952,8 @@ await shoot({
     { tab: 'aggregate', file: 'aggregate-dark.png' },
     { tab: 'saver', file: 'saver-dark.png' },
     { tab: 'routing', file: 'routing-dark.png' },
+    { tab: 'extensions', file: 'extensions-dark.png' },
+    { tab: 'picks', file: 'picks-dark.png' },
   ],
 })
 
@@ -749,6 +965,7 @@ await shoot({
     { tab: 'aggregate', file: 'en-aggregate-narrow.png' },
     { tab: 'saver', file: 'en-saver-narrow.png' },
     { tab: 'routing', file: 'en-routing-narrow.png' },
+    { tab: 'picks', file: 'en-picks-narrow.png' },
   ],
 })
 
@@ -765,7 +982,8 @@ async function interactionPass() {
   page.on('pageerror', error => errors.push(String(error?.message ?? error)))
   await page.goto(`${origin}/?locale=zh`, { waitUntil: 'load' })
   await page.waitForSelector('.ofm_tabs .ofm_tab', { timeout: 15000 })
-  await page.click(`.ofm_tabs .ofm_tab >> nth=${TABS.indexOf('saver')}`)
+  await page.locator('.ofm_navgroup', { hasText: '调优' }).first().click()
+  await page.click('#ofm-tab-saver')
   await waitForSettled(page)
   const rtk = page.locator('.ofm_sec').nth(2).locator('.ofm_switch').first()
   const read = async () => await rtk.getAttribute('aria-checked')
@@ -785,13 +1003,31 @@ async function interactionPass() {
 }
 
 // ── wrap up ──────────────────────────────────────────────────────────────────
+if (process.env.OFM_PREVIEW_HOLD === '1') {
+  // Manual-inspection mode: keep the mounted shell serving and let a human (or
+  // a second browser) look at it — for the machines where the bundled
+  // playwright/chromium pair cannot drive a click at all.
+  say(`holding the preview open at ${origin} until interrupted (OFM_PREVIEW_HOLD=1)`)
+  await new Promise(() => {})
+}
 await browser.close()
+if (process.argv.includes('--hold')) {
+  say(`holding the preview open at ${origin} (--hold)`)
+  await new Promise(() => {})
+}
 server.close()
 for (const dispose of ctx.__disposers ?? []) { try { dispose() } catch { /* teardown is best effort */ } }
 freeLane.close()
 feedServer.close()
 aggregateServer.close()
-fs.rmSync(home, { recursive: true, force: true })
+// Windows keeps a handle on the scratch home for a beat after the browser and
+// the extension workers let go; a locked temp dir must not fail an otherwise
+// green run (the OS clears it on its own).
+try {
+  fs.rmSync(home, { recursive: true, force: true })
+} catch (error) {
+  say(`cleanup: the scratch home stayed locked (${String(error?.code ?? error?.message ?? error)}); leaving ${home} for the OS`)
+}
 
 say('')
 say(`${report.length} screenshots in ${OUT_DIR}`)
@@ -843,7 +1079,7 @@ window.__ModuleLoader__ = {
     try {
       window.__plugin = record.factory(name => {
         if (name === 'react') return window.__previewReact
-        if (name === 'react-dom') return window.__previewReactDOMClient
+        if (name === 'react-dom') return window.__previewReactDOM
         if (name === 'react-dom/client') return window.__previewReactDOMClient
         throw new Error('the preview shell provides no module "' + name + '"')
       })

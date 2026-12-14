@@ -1,20 +1,7 @@
 /**
  * Qoder 产品配置。
  *
- * ## 为什么不复用 `BuddyProduct` / `LobsteraiProduct`
- *
  * Qoder 的协议与现有四个 provider **都不同源**：
- *
- * | 维度 | codearts | buddy/workbuddy | lobsterai | qoder |
- * |------|----------|-----------------|-----------|-------|
- * | 登录 | OAuth 回调 | external-link 轮询 | 本地回调 + authCode | PKCE 设备码轮询 |
- * | 续期 | refresh_token | refresh_token | refresh_token + 身份字段 | refresh_token + machine_id |
- * | 签名 | HMAC-SHA256 | 无 | 无 | 无（推理） |
- *
- * 且 `BuddyProduct.id` 是字面量联合 `'buddy' | 'workbuddy'`，加值会牵动
- * `productById` / `registerBuddyLlm` 一串调用点。故这里定义**平行**的
- * `QoderProduct` —— 共用的是架构**模式**（产品差异收敛到单一真相源），
- * 不是那个类型。
  *
  * ## 数据来源
  *
@@ -26,10 +13,11 @@
  *   （字符串经 `_$d = base64 → XOR("tqrRVttEZQ4G")` 编码）
  */
 
+import type { RpcModelListResponse } from './types.js'
+
 /** 兜底模型目录中的一个条目（字段口径见下方 `QODER_FALLBACK_MODELS` 的注释）。 */
 export interface QoderFallbackModel {
   /** 模型目录 **key**（如 `qfmodel`）。
-
    * ⚠️ **必须走加密端点** `agent_chat_generation` —— 公开的
    * `/model/v1/chat/completions` 不认这些 key（见 `src/qoder-wasm.ts`）。 */
   id: string
@@ -58,8 +46,8 @@ export interface QoderFallbackModel {
    *
    * ⚠️ **它是「目录下发那一刻」的生效价，会随错峰窗口变化** ——
    * 窗口内是折后价、窗口外是原价。因此本表存的是**采集时刻的值**，
-   * 展示时须结合 {@link QoderModelPromotion} 的窗口**本地推算**当前价
-   * （见 `qoderDisplayName`），不要把它当成恒定原价。
+   * 展示时必须标明采集日期和“快照参考”，不要把历史免费状态或促销窗口
+   * 当作今天的价格（见 `qoderDisplayName`）。
    *
    * 实测本机 catalog（2026-09-21，17 个 chat 模型）：
    * `qfmodel`（Qwen3.8-Flash）= **0**、`qmodel` = 0.04、`qmodel_latest`/
@@ -82,15 +70,14 @@ export interface QoderFallbackModel {
    *
    * ⚠️ **`active` 是「目录下发那一刻」的快照，不可作为长期判据**：
    * 用户长时间不重启客户端时它会过期。真实窗口由 `windowStart`/`windowEnd`
-   * 描述且稳定，故展示时**按当前时间本地推算**是否在窗口内
-   * （见 `qoderDisplayName` 的 `promotionActiveNow`），`active` 仅作回退。
+   * 描述历史活动窗口，不证明今天仍有同样的促销；界面只展示快照倍率。
    *
    * 实测三档（`qfmodel` 无 promotion；`qmodel_38max` 是 4 折、
    * `qmodel_latest` 是 2 折），窗口统一为 22:00–08:00（Asia/Singapore）。
    *
    * 关系式（实测三条全部吻合）：
    * `priceFactor === beforePromotionPriceFactor × discountFactor`
-   * —— 故可据原价与折扣推算任意时刻的生效价。
+   * —— 只描述采集时的促销关系，不用来推算今天的生效价。
    */
   promotion?: QoderModelPromotion
   /**
@@ -155,19 +142,12 @@ export interface QoderModelPromotion {
   windowEnd?: string
   /**
    * 中文角标文案（远端 `badge.zh`，如「错峰 4 折」）。
-   *
-   * ⚠️ **当前不参与展示**：Qoder 的折扣已统一为「原价→折后价」箭头形态
-   * （与 TRAE / buddy 一致），角标与箭头信息**冗余**（0.2/0.5 本就是 4 折）。
-   * 字段保留是因为它是目录下发的原始数据，重新采集时仍可对照；
-   * 若将来要恢复角标，改 `qoderDisplayName` 即可。
    */
   badgeZh?: string
 }
 
 /**
  * Qoder 产品配置。
- *
- * 与 `BuddyProduct` / `LobsteraiProduct` 平行，字段全部为 Qoder 实际需要的。
  */
 export interface QoderProduct {
   /**
@@ -278,11 +258,6 @@ export interface QoderProduct {
   defaultCredentialRef: string
   /**
    * 单张请求图片的像素预算（issue !IKITT9）。
-   *
-   * ⚠️ qoder 撞的**不是**腾讯那道「图片视觉 token 预算」，而是**请求体体积**：
-   * 实测 8 张 2560×1600 原图能过、15 张（≈57 MiB）直接 `TRANSPORT: fetch failed`。
-   * 两种约束只有「缩放图片」这一个共同解法，所以这里同样要配预算。
-   * 未配置时适配器用 `DEFAULT_IMAGE_PIXEL_BUDGET`。
    */
   imagePixelBudget?: number
   /**
@@ -294,7 +269,7 @@ export interface QoderProduct {
    */
   imageMaxBytes?: number
   /**
-   * 模型列表不可用时的兜底模型目录（本插件不发远端请求，恒用它）。
+   * 模型列表不可用时的兜底模型目录；实时目录由 qoder-catalog.ts 拉取。
    *
    * ⚠️ **只有模型列表需要 WASM 签名**，不要据此推断其它端点：
    * 推理（`model/v1/chat/completions`）、用户信息（`api/v1/userinfo`）、
@@ -303,6 +278,29 @@ export interface QoderProduct {
    * （见 `src/qoder-credits.ts` 的模块注释）。
    */
   fallbackModels: readonly QoderFallbackModel[]
+  /** 本地目录/价格快照的采集日期，不是最后一次打开或刷新页面的日期。 */
+  catalogSnapshotDate: string
+}
+
+export type QoderCatalogInfo = NonNullable<RpcModelListResponse['catalog']>
+
+export function qoderCatalogInfo(product: QoderProduct): QoderCatalogInfo {
+  return {
+    source: 'static-snapshot',
+    snapshotDate: product.catalogSnapshotDate,
+    pricing: 'reference-only',
+    refreshSupported: false,
+    refreshUnavailableReason: 'missing-authorized-catalog-contract',
+  }
+}
+
+export function qoderLiveCatalogInfo(refreshedAt: string): QoderCatalogInfo {
+  return {
+    source: 'live',
+    refreshedAt,
+    pricing: 'reference-only',
+    refreshSupported: true,
+  }
 }
 
 /**
@@ -456,6 +454,7 @@ export const QODER: QoderProduct = {
   userAgentPrefix: 'qoder',
   defaultCredentialRef: 'QODER_ACCESS_TOKEN',
   fallbackModels: QODER_FALLBACK_MODELS,
+  catalogSnapshotDate: '2026-09-21',
 }
 
 /**
@@ -628,6 +627,7 @@ export const QODER_CN: QoderProduct = {
   userAgentPrefix: 'qoder',
   defaultCredentialRef: 'QODERCN_ACCESS_TOKEN',
   fallbackModels: QODER_CN_FALLBACK_MODELS,
+  catalogSnapshotDate: '2026-09-27',
 }
 
 /**
@@ -641,9 +641,6 @@ export const ALL_QODER_PRODUCTS: readonly QoderProduct[] = [QODER, QODER_CN]
 
 /**
  * 按 provider id 取 Qoder 产品配置；未知 id 返回 undefined。
- *
- * 与 `productById`（CodeBuddy 系）/ `lobsteraiProductById` 分开：
- * 三者返回**不同类型**，合并会让调用方拿到联合类型后不得不做类型收窄。
  */
 export function qoderProductById(id: string): QoderProduct | undefined {
   return ALL_QODER_PRODUCTS.find((product) => product.id === id)

@@ -10,9 +10,20 @@
  *
  * Run: node scripts/client-lint.mjs
  */
-import fs from 'node:fs'
+import vm from 'node:vm'
+import ts from 'typescript'
+import { checkClientBuild, clientLocation } from './build-client.mjs'
 
-const source = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+const client = checkClientBuild()
+const source = client.bytes.toString('utf8')
+const location = offset => clientLocation(client, Buffer.byteLength(source.slice(0, offset)))
+try {
+  new vm.Script(source, { filename: 'client.js' })
+} catch (error) {
+  const line = Number(error.stack?.match(/^client\.js:(\d+)/)?.[1])
+  const offset = line > 0 ? source.split('\n').slice(0, line - 1).join('\n').length + (line > 1 ? 1 : 0) : 0
+  throw new SyntaxError(`${location(offset)}: ${error.message}`, { cause: error })
+}
 
 globalThis.window = { __ModuleLoader__: { load: record => { globalThis.__registered = record } } }
 globalThis.document = {
@@ -33,11 +44,6 @@ const stubReact = {
   useCallback: fn => fn,
 }
 
-/** A react-dom stand-in: the platform seed ships it, so the bundle may require it. */
-const stubReactDom = {
-  createPortal: (node, target) => ({ portal: true, node, target }),
-}
-
 // The wrapper is a single expression, so a Function body reproduces the browser's
 // script semantics without needing a DOM or a module graph.
 new Function('window', 'document', 'navigator', source)(globalThis.window, globalThis.document, { language: 'zh-CN' })
@@ -45,15 +51,19 @@ new Function('window', 'document', 'navigator', source)(globalThis.window, globa
 const problems = []
 const record = globalThis.__registered
 
+if (!source.includes("ReactDOM.createPortal") || !source.includes("data-ofm-announcement-root") || !source.includes('document.body.appendChild(host)')) {
+  problems.push('announcement overlay must use a body-level portal host')
+}
+
 if (record === undefined) {
   problems.push('the bundle never registered itself with the module loader')
 } else {
-  if (record.id !== 'dsh-our-free-model-fish') problems.push(`registered id "${record.id}" must equal the package name`)
+  if (record.id !== 'dsh-our-free-model') problems.push(`registered id "${record.id}" must equal the package name`)
   if (typeof record.factory !== 'function') problems.push('factory is not a function')
   else {
     const exports = record.factory(name => {
       if (name === 'react') return stubReact
-      if (name === 'react-dom') return stubReactDom
+      if (name === 'react-dom') return { createPortal: (children, container) => ({ type: 'portal', children, container }) }
       throw new Error(`the browser half may only require react or react-dom; it asked for "${name}"`)
     })
     if (typeof exports.apply !== 'function') problems.push('exports.apply is missing')
@@ -74,16 +84,27 @@ for (const match of source.matchAll(/\blist\(\s*t\s*,\s*\[([^\]]*)\]/g)) {
 if (used.size === 0) problems.push('no t(...) call found — the matcher has drifted from the source')
 
 const KEYS = {}
-for (const language of ['zh', 'en']) {
-  const start = source.indexOf(`      ${language}: {`)
-  if (start === -1) { problems.push(`${language} dictionary block not found`); continue }
-  const end = source.indexOf('\n      },', start)
-  const block = source.slice(start, end)
-  // A key is either a bare identifier or a quoted string; dotted keys must be quoted.
-  const found = new Set()
-  for (const match of block.matchAll(/^\s*'([A-Za-z][\w.]*)'\s*:/gm)) found.add(match[1])
-  for (const match of block.matchAll(/^\s*([A-Za-z][A-Za-z0-9]*)\s*:\s*(?=[^{\s])/gm)) found.add(match[1])
-  KEYS[language] = found
+const copy = client.parts.find(part => part.name === 'client/src/10-copy.js')
+const copySource = ts.createSourceFile(copy.name, copy.bytes.toString('utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+const dictionary = copySource.statements.flatMap(statement => ts.isVariableStatement(statement) ? [...statement.declarationList.declarations] : [])
+  .find(declaration => ts.isIdentifier(declaration.name) && declaration.name.text === 'DICT')?.initializer
+for (const language of ['zh', 'en', 'ru']) {
+  const block = dictionary && ts.isObjectLiteralExpression(dictionary)
+    ? dictionary.properties.find(property => ts.isPropertyAssignment(property) && property.name.text === language)?.initializer : undefined
+  if (!block || !ts.isObjectLiteralExpression(block)) { problems.push(`${language} dictionary block not found`); continue }
+  const found = new Map()
+  for (const property of block.properties) {
+    const position = copySource.getLineAndCharacterOfPosition(property.getStart(copySource))
+    const keyLocation = `${copy.name}:${position.line + 1}:${position.character + 1}`
+    if (!ts.isPropertyAssignment(property) || !(ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name) || ts.isNumericLiteral(property.name))) {
+      problems.push(`${keyLocation}: ${language} dictionary keys must be static properties`)
+      continue
+    }
+    const key = property.name.text
+    if (found.has(key)) problems.push(`${keyLocation}: ${language} duplicate key '${key}' (first defined at ${found.get(key)})`)
+    else found.set(key, keyLocation)
+  }
+  KEYS[language] = new Set(found.keys())
 }
 
 /** Keys reached through a template or a table rather than a `t('literal')`. */
@@ -91,9 +112,22 @@ const INDIRECT = new Set([
   'state.available', 'state.region-blocked', 'state.throttled', 'state.unavailable', 'state.unknown',
   'ann.preamble', 'ann.models', 'ann.steps', 'ann.features', 'ann.updates',
   'level.info', 'level.update', 'level.warn', 'level.urgent',
+  // The feedback form picks its placeholder from the selected report kind
+  // (`t(kind === 'bug' ? 'fb.titlePlaceholderBug' : …)`), so the two pairs only
+  // ever reach `t` through a ternary rather than as literals.
+  'fb.titlePlaceholderBug', 'fb.titlePlaceholderWish',
+  'fb.detailPlaceholderBug', 'fb.detailPlaceholderWish',
+  // Backup action callbacks store a bounded notice key and localize that key
+  // at render time, so an in-flight result follows the current language.
+  'chan.backup.tooBig', 'chan.backup.invalidJson',
+  'chan.backup.exportFailed', 'chan.backup.importFailed',
+  'chan.backup.exported', 'chan.backup.imported',
+  'routing.ioExport', 'routing.ioImport', 'routing.ioNote', 'routing.ioInvalid',
+  'routing.ioTooBig', 'routing.ioExported', 'routing.ioImported', 'routing.ioConfirm',
+  'routing.ioExportFailed', 'routing.ioImportFailed',
 ])
 
-for (const language of ['zh', 'en']) {
+for (const language of ['zh', 'en', 'ru']) {
   for (const key of used) {
     if (!KEYS[language]?.has(key)) problems.push(`t('${key}') has no ${language} entry`)
   }
@@ -104,7 +138,13 @@ for (const key of KEYS.zh ?? []) {
 for (const key of KEYS.en ?? []) {
   if (!KEYS.zh?.has(key)) problems.push(`'${key}' exists in en but not zh`)
 }
-for (const language of ['zh', 'en']) {
+for (const key of KEYS.zh ?? []) {
+  if (!KEYS.ru?.has(key)) problems.push(`'${key}' exists in zh but not ru`)
+}
+for (const key of KEYS.ru ?? []) {
+  if (!KEYS.zh?.has(key)) problems.push(`'${key}' exists in ru but not zh`)
+}
+for (const language of ['zh', 'en', 'ru']) {
   for (const key of KEYS[language] ?? []) {
     if (used.has(key) || INDIRECT.has(key) || key.startsWith('meta.')) continue
     problems.push(`${language} key '${key}' is never used`)
@@ -115,6 +155,10 @@ for (const language of ['zh', 'en']) {
 const cssStart = source.indexOf('const CSS = `')
 const css = source.slice(cssStart + 'const CSS = `'.length, source.indexOf('\n`', cssStart))
 if (css.length === 0) problems.push('the stylesheet block was not located')
+const switchStyle = css.match(/\.ofm_switch\{([^}]+)\}/)?.[1] ?? ''
+for (const reset of ['appearance:none', 'background:transparent', 'border:0', 'padding:0', 'font:inherit', 'color:inherit']) {
+  if (!switchStyle.includes(reset)) problems.push(`switch button must reset ${reset}`)
+}
 const declared = new Set([...css.matchAll(/\.(ofm_[A-Za-z0-9_]+)/g)].map(match => match[1]))
 
 const referenced = new Set()
@@ -173,9 +217,13 @@ for (const name of referenced) if (!declared.has(name)) problems.push(`.${name} 
 for (const name of declared) if (!referenced.has(name)) problems.push(`.${name} is styled but never emitted`)
 
 if (problems.length === 0) {
-  console.log(`client-lint: OK (${used.size} copy keys used, ${declared.size} style rules)`)
+  console.log(`client-lint: OK (${used.size} copy keys used, ${declared.size} style rules, ${client.parts.length} source fragments)`)
 } else {
   console.log(`client-lint: ${problems.length} problem(s)`)
-  for (const problem of problems) console.log(`  - ${problem}`)
+  for (const problem of problems) {
+    const token = problem.match(/t\('([^']+)'\)/)?.[1] ?? problem.match(/'([^']+)'/)?.[1] ?? problem.match(/\.(ofm_\w+)/)?.[1]
+    const offset = token && !problem.startsWith('client/') ? source.indexOf(token) : -1
+    console.log(`  - ${problem}${offset < 0 ? '' : ` (${location(offset)})`}`)
+  }
   process.exit(1)
 }

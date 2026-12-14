@@ -1,3 +1,5 @@
+import { withQueueAccountRotation } from './queue-rotation.js'
+import { checkQueuedResponse } from './model-queue.js'
 /**
  * Gemini（Cloud Code Assist）模型适配器。
  *
@@ -65,6 +67,8 @@ import {
 import { consumeGeminiSse, translateGeminiRequest } from './gemini-messages.js'
 import { persistGeminiProject, resolveGeminiProject } from './gemini-project.js'
 import type { GeminiSigStore } from './gemini-sigstore.js'
+import { geminiStreamGate } from './gemini-gate.js'
+import { buildModelChain, geminiModelHealth, isModelUnavailable } from './gemini-models.js'
 
 /** 最多换几个账号（含起始账号）。 */
 const GEMINI_MAX_ROTATE = 3
@@ -141,13 +145,6 @@ const GEMINI_MAX_SESSION_BUMPS = 1
  *  the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}
  * ```
  *
- * ⚠️ **harness 的 `isContextWindowExceededError` 认不出这句话** —— 实测其五个
- * 分支里最接近的 `EXCEEDS_MODEL_CONTEXT` 要求 `exceed...` 与 `context` 同时
- * 出现（`\b(?:input|prompt|request)\b.{0,40}\bexceed\b.{0,40}\bcontext\b`），
- * 而这句话里**一个 `context` 都没有**。这与 `buddy-adapter.ts` 当年漏判
- * 「prompt is too long: N tokens > M maximum」是**同一类缺陷**，修法也相同：
- * 本仓库补一条专属判据。
- *
  * ⚠️ 判据要求「token count」+「exceeds the maximum」两个特征同时出现，
  * 避免把别的内容类 400 误判成溢出（宽泛措辞会误判，代价见上）。
  */
@@ -179,10 +176,6 @@ const GEMINI_TOKEN_COUNT_OVERFLOW =
  * `INVALID_REQUEST`（`httpErrorCode` 的 400 兜底）就**连一次压缩的机会都没有**，
  * 长会话越过窗口后每轮都报废、用户只能开新会话。
  * 归成溢出的最坏结果只是一次无效的压缩尝试。方向取「宁可多判一次溢出」。
- *
- * 判定口径与 `buddy-adapter.ts` / `llm-adapter.ts` 的 `httpErrorCode` 一致：
- * 用**完整报文**（不先用 `errorDetail` 归一化 —— 那会丢掉 `extError` /
- * `displayMsg` 等结构化字段，实测会漏判）。
  */
 function isGeminiContextOverflow(text: string): boolean {
   return isContextWindowExceededError(text) || GEMINI_TOKEN_COUNT_OVERFLOW.test(text)
@@ -197,14 +190,11 @@ export interface GeminiAdapterOptions {
   /** 解析当前可用凭据。 */
   resolveCredential: (modelId?: string) => Promise<GeminiCredential | undefined>
   /** 凭据失效时的处理（续期或换号，由接线侧决定）。 */
-  refresh: () => Promise<void>
+  refresh: (accountId?: string, reason?: 'auth') => Promise<void>
   /** 账号池（目录门控、黑名单、限流切号）。 */
   accountPool?: AccountPool
   /**
    * 内联一张图片为**原始字节**（由调用方桥接 `ctx.attachments.readImage`）。
-   *
-   * ⚠️ 契约与 `buddy-adapter.ts:195` 一致：**读不到必须抛错**，不得返回空。
-   * 静默丢图会让用户以为图片被模型看到了（与 cline / lobsterai 同口径）。
    */
   readImage?: (attachment: unknown) => Promise<{ data: Uint8Array; mediaType: string }>
   /**
@@ -379,9 +369,6 @@ export class GeminiAdapter extends LlmAdapter {
 
   /**
    * 收集并内联本次请求涉及的全部图片。
-   *
-   * ⚠️ 两跳都失败时**必须抛错**（`buddy-adapter.ts:1239-1285` 的权威写法）：
-   * 静默丢弃会表现为「图片凭空消失、模型答非所问」，是最难排查的一类问题。
    */
   private async collectInlineImages(
     messages: GenerateOptions['messages'],
@@ -480,7 +467,12 @@ export class GeminiAdapter extends LlmAdapter {
 
     let credential = await this.options.resolveCredential(options.model)
     if (credential === undefined || isGeminiExpired(credential)) {
-      await this.options.refresh()
+      const refreshAccountId = credential !== undefined && this.options.accountPool !== undefined
+        ? await this.options.accountPool
+          .findAccountIdByCredential(this.product.id, credential.access_token)
+          .catch(() => '')
+        : ''
+      await this.options.refresh(refreshAccountId === '' ? undefined : refreshAccountId)
       credential = await this.options.resolveCredential(options.model)
     }
     if (credential === undefined || credential.access_token === '') {
@@ -497,7 +489,10 @@ export class GeminiAdapter extends LlmAdapter {
       && declared?.efforts.some((item) => String(item.id) === requested) === true
       ? requested
       : undefined
-    const spec = geminiModelSpec(options.model, effort)
+    const modelChain = buildModelChain(options.model, geminiModelHealth)
+    let modelCursor = 0
+    let activeModel = modelChain[modelCursor] ?? geminiCanonicalModelId(options.model)
+    let spec = geminiModelSpec(activeModel, effort)
 
     const images = await this.collectInlineImages(options.messages, entry, options.model)
 
@@ -539,6 +534,8 @@ export class GeminiAdapter extends LlmAdapter {
       lastBaseSessionId = base
       return sessionBumps.get(base) ?? 0
     }
+
+    const releaseGate = await geminiStreamGate.acquire(options.signal)
 
     try {
       while (true) {
@@ -643,7 +640,9 @@ export class GeminiAdapter extends LlmAdapter {
           )
         }
 
+        response = await checkQueuedResponse(response)
         if (response.ok) {
+          geminiModelHealth.clear(activeModel)
           if (response.body === null) {
             throw new LlmError('gemini: 响应缺少 body', 'EMPTY_RESPONSE')
           }
@@ -665,6 +664,15 @@ export class GeminiAdapter extends LlmAdapter {
         const text = await response.text().catch(() => '')
         lastFailure = { status: response.status, text }
         const status = response.status
+
+        if (status === 404) {
+          if (!endpointSwitched) {
+            endpointSwitched = true
+            endpointIdx = endpointIdx === 0 ? 1 : 0
+            continue
+          }
+          throw this.classifyFailure(status, text)
+        }
 
         // 1. 签名被拒 → 去签重试一次（同账号同端点）。
         if (isGeminiSignatureError(text) && !droppedSignatures) {
@@ -690,7 +698,6 @@ export class GeminiAdapter extends LlmAdapter {
         }
 
         const endpointFirst = status === 403
-          || status === 404
           || (status === 400 && isGeminiSwitchableText(text))
         const quotaLike = status === 429 || (status === 400 && isGeminiQuotaText(text))
 
@@ -705,6 +712,22 @@ export class GeminiAdapter extends LlmAdapter {
           throw this.classifyFailure(status, text)
         }
 
+        if (isModelUnavailable(status, text)) {
+          geminiModelHealth.penalise(activeModel)
+          if (modelCursor < modelChain.length - 1) {
+            modelCursor += 1
+            activeModel = modelChain[modelCursor] as string
+            spec = geminiModelSpec(activeModel, effort)
+            endpointIdx = 0
+            endpointSwitched = false
+            droppedSignatures = false
+            this.options.logger?.warn?.(
+              `gemini: ${status} on ${modelChain[modelCursor - 1]}, retrying with ${activeModel}`,
+            )
+            continue
+          }
+        }
+
         // 2. 先换端点（廉价兜底，一次）。
         if ((endpointFirst || status === 429) && !endpointSwitched) {
           endpointSwitched = true
@@ -715,7 +738,7 @@ export class GeminiAdapter extends LlmAdapter {
         // 3. 401 → 先续期一次，再考虑换账号。
         if (status === 401 && !refreshedOnce) {
           refreshedOnce = true
-          await this.options.refresh().catch(() => {})
+          await this.options.refresh(undefined, 'auth').catch(() => {})
           const refreshed = await this.options.resolveCredential(options.model).catch(() => undefined)
           if (refreshed !== undefined && refreshed.access_token !== '') {
             credential = refreshed
@@ -741,6 +764,9 @@ export class GeminiAdapter extends LlmAdapter {
               tried.add(next.entry.id)
               currentAccountId = next.entry.id
               credential = next.credential as unknown as GeminiCredential
+              modelCursor = 0
+              activeModel = modelChain[modelCursor] as string
+              spec = geminiModelSpec(activeModel, effort)
               // 换号后重置端点与去签状态：新账号值得从默认端点、带签名再试一次。
               endpointIdx = 0
               endpointSwitched = false
@@ -762,6 +788,7 @@ export class GeminiAdapter extends LlmAdapter {
     } finally {
       // 中途异常也要落盘：签名缓存是「下次能命中」的唯一来源。
       await sigStore?.flush().catch(() => {})
+      releaseGate()
       void lastFailure
     }
   }
@@ -802,7 +829,7 @@ export function registerGeminiLlm(
   options: GeminiAdapterOptions,
 ): GeminiAdapter {
   const product = options.product ?? GEMINI
-  const adapter = new GeminiAdapter(options)
+  const adapter = withQueueAccountRotation(product.id, options, scoped => new GeminiAdapter(scoped))
   registerAdapterIdempotent(ctx.llm, [product.id], adapter)
   return adapter
 }

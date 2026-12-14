@@ -1,20 +1,9 @@
+import { throwIfModelQueued } from './model-queue.js'
+import { discardResponseBody } from '../../../src/response-body.js'
+import { withQueueAccountRotation } from './queue-rotation.js'
+import { checkQueuedResponse } from './model-queue.js'
 /**
  * LobsterAI（有道龙虾）LLM 适配器。
- *
- * 骨架取自 `src/buddy-adapter.ts`（本插件已验证的实现），但**协议差异全部重写**：
- * LobsterAI 与腾讯系只在「OpenAI 兼容 + SSE」这一层相同，其余没有一处能照抄。
- *
- * ## 与 `BuddyAdapter` 的关键差异（逐条对应计划文档 §3.5-C）
- *
- * | 项 | 处理 |
- * |---|---|
- * | URL | `${product.apiBase}/api/proxy/v1/chat/completions` |
- * | 请求头 | 只设 `Authorization` / `Content-Type` / `Accept` / `User-Agent` / `X-LobsterAI-Client-*`；**不设**腾讯系归属头 |
- * | `stream` | **恒为 `true`** —— 上游只支持 SSE，`stream:false` 返回 500 |
- * | `tool_choice` | **不适用**：DSH 的 `GenerateOptions` 无该字段，且 body 由本适配器自建，天然不会出现（Go 桥接层要归一化是因为它转发客户端的原始 body） |
- * | `prompt_cache_key` | **不发** —— 那是腾讯后端的前缀缓存机制，此处未实测支持 |
- * | 思考等级 | **不照抄** buddy 的 deepseek 补档逻辑（那是针对腾讯后端实测的）；仅透传 |
- * | 图片 | **不支持**，`inputModalities` 恒为 `['text']` |
  *
  * 可以原样复用的是 `src/sse.ts` 的三个工具函数（`readWithIdleTimeout` /
  * `resolveToolPairing` / `normalizeToolArguments` / `isTruncatedArguments`）——
@@ -32,7 +21,7 @@ import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelIn
 import { AccountPool, providerCatalogVisible } from './account-pool.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { settingsNamespaceFor } from './settings-compat.js'
-import { parseRateLimitError } from './llm-adapter.js'
+import { parseRateLimitError } from './rate-limit.js'
 import {
   LOBSTERAI_CHAT_PATH,
   LOBSTERAI_MODELS_PATH,
@@ -49,6 +38,7 @@ import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
 import {
   classifyLobsteraiError,
   classifyLobsteraiStreamError,
+  parseLobsteraiSuspendedResetAt,
   recordsLobsteraiRateLimit,
   shouldRotateLobsteraiAccount,
   type LobsteraiErrorKind,
@@ -156,9 +146,6 @@ export interface LobsteraiRemoteModel {
   contextWindow?: number
   /**
    * 计费倍率（`data.costMultiplier`）。
-   *
-   * ⚠️ 与 buddy 系的 `credits` **形态完全不同**：本处是**裸数字**（实测 `0.05`），
-   * 而 buddy 是字符串 `"x0.05"`。不要共用解析函数。
    */
   costMultiplier?: number
   /** 是否接受图片输入。 */
@@ -286,7 +273,7 @@ export function parseLobsteraiModels(body: unknown): LobsteraiRemoteModel[] {
     }
     const description = readStringField(record, 'description')
     if (description.length > 0) model.description = description
-    // 计费倍率：**裸数字**（实测 0.05 / 1.08 / 20）。与 buddy 系的字符串
+
     // `"x0.05"` 形态不同，故各自解析。只在为正数时带上（0 在业务上无意义）。
     const costMultiplier = readNumberField(record, 'costMultiplier')
     if (costMultiplier !== undefined && costMultiplier > 0) model.costMultiplier = costMultiplier
@@ -322,7 +309,7 @@ export interface LobsteraiAdapterOptions {
   /** 从凭据存储解析凭据。 */
   resolveCredential: (modelId?: string) => Promise<LobsteraiCredential | undefined>
   /** 静默续期凭据。 */
-  refresh: () => Promise<void>
+  refresh: (accountId?: string, reason?: 'auth') => Promise<void>
   /** 动态拉取远端模型列表；失败时回退到 `product.fallbackModels`。 */
   fetchRemoteModels?: () => Promise<LobsteraiRemoteModel[]>
   /** 解析当前客户端版本号（chat 与模型列表都要带）。 */
@@ -342,9 +329,6 @@ export interface LobsteraiAdapterOptions {
    *
    * ⚠️ 与 {@link readImage} 的错误契约**相反**：不可用时必须返回 `undefined`
    * 而不是抛错。判据与回退都在共享的 `projectRequestImage` 里。
-   *
-   * 背景（issue !IKITT9）：LobsterAI 撞的是**请求体体积**（实测 12 张原图能过、
-   * 13 张 ≈50 MiB 回 `SERVER code=500`），不是腾讯那道图片 token 预算。
    */
   readImageRequest?: (
     attachment: unknown,
@@ -365,7 +349,6 @@ function contentToText(content: unknown): string {
     .join('')
 }
 
-/** 工具结果内嵌图片的载体文本（与 buddy / 官方 deepseek 适配器同名同义）。 */
 const TOOL_RESULT_IMAGE_TEXT = 'Attached image(s) from tool result:'
 
 /**
@@ -441,12 +424,6 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
 /**
  * 将 harness 对话消息序列化为 OpenAI chat-completions 传输格式。
  *
- * 与 buddy 适配器的差异：这里**不强制** assistant 携带 `reasoning_content`
- * （那是腾讯后端对推理模型的要求，未在 LobsterAI 上实测），
- * 但仍保留其中的**通用协议要求**：
- * - 孤儿工具调用清理（见 `resolveToolPairing` 的说明，后端会 400）；
- * - 正文为空且有 `tool_calls` 时 `content` 必须为 `null`（OpenAI 规范）。
- *
  * 图片：`imageUrls` 为 `undefined` 表示整个请求没有图片；非 undefined
  * （**含空 Map**）时把 user 消息升级为多模态 parts。空 Map 不能降级为
  * undefined —— 那会让「图片存在但字节读取失败」的 `[image unavailable]`
@@ -469,7 +446,7 @@ function serializeMessages(
 
   // 工具结果内嵌图片（`read_image` 等）不能并入 `role:'tool'` 消息：该角色的
   // content 只能是字符串，且必须紧跟其 assistant tool_call，中间插消息会 400。
-  // 故挂起到其后的独立 user 消息统一发出（与 buddy 适配器同款处理）。
+
   let pendingToolImages: Array<Record<string, unknown>> = []
   const flushToolImages = (): void => {
     if (pendingToolImages.length === 0) return
@@ -504,6 +481,7 @@ function serializeMessages(
         .map((block) => String(block.text))
         .join('')
       const text = contentToText(content)
+      if (text.trim().length === 0 && toolCalls.length === 0) continue
       // 挂起的工具结果图片必须在 assistant 之前发出，否则会漂到这条
       // assistant 之后，与产生它们的工具调用脱节。
       flushToolImages()
@@ -533,7 +511,7 @@ function serializeMessages(
     if (parts !== undefined) {
       flushToolImages()
       wire.push({ role: 'user', content: parts })
-    } else if (text.length > 0 || toolResults.length === 0) {
+    } else if (text.trim().length > 0) {
       flushToolImages()
       wire.push({ role: 'user', content: text })
     }
@@ -634,6 +612,33 @@ function buildLobsteraiFailure(input: LobsteraiFailureInput): LlmError {
     return new LlmError(`${prefix}（${detail}）`, 'QUOTA_EXCEEDED', { status })
   }
 
+  // 临时停用（200 + 流内错误帧）与 403 封号同源：上游给了恢复时刻，但反复重试
+  // 或继续换号会把「暂时」变成「永久」。文案必须把时刻说清楚，并明确请用户
+  // 别再硬试、改走官方客户端 —— 否则用户只会看到一个可重试的 SERVER 错误，
+  // 然后靠重试把自己的账号推到封号（issue #850）。
+  if (kind === 'suspended') {
+    const resetAtMs = parseLobsteraiSuspendedResetAt(text)
+    const when = resetAtMs === null
+      ? '上游未给出可解析的恢复时刻'
+      : `预计 ${new Date(resetAtMs).toLocaleString('zh-CN')} 恢复`
+    return new LlmError(
+      `lobsterai: 账号被上游风控暂时停用，${when}；请避免连续重试，`
+        + `并改用有道龙虾官方客户端或官网访问（${detail}）`,
+      'PERMISSION',
+      { status: status === 0 ? 403 : status },
+    )
+  }
+
+  // 风控停用不是「等一下就好」：换号不解决、额度次日也不会恢复。
+  // 必须让用户知道该去平台申诉或换平台，否则只会反复重试（issue #850）。
+  if (kind === 'banned') {
+    return new LlmError(
+      `lobsterai: 账号被上游风控停用，需要到平台申诉或更换账号（${detail}）`,
+      'AUTH',
+      { status: status === 0 ? 403 : status },
+    )
+  }
+
   if (exhausted) {
     return new LlmError(
       `lobsterai: 模型 ${model} 所有账号均不可用（${detail}）`,
@@ -672,8 +677,6 @@ function httpErrorCode(status: number): string {
 
 /**
  * 判断是否为传输级错误（可重试的 TRANSPORT）。
- *
- * 与 buddy 适配器同源：半开连接与 TCP 重置都会以这些特征出现。
  */
 function isTransportError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
@@ -823,10 +826,6 @@ export class LobsteraiAdapter extends LlmAdapter {
   /**
    * 静态兜底模型目录。
    *
-   * **不做 buddy 那样的「以兜底表为准」裁剪**（`reconcileWithFallback`）：
-   * LobsterAI 的远端接口是**权威的**（产品兜底表本身就是从它实测抄来的），
-   * 远端可用时应完全采信，兜底只在远端整体失败时顶替。
-   *
    * ⚠️ 兜底表**不含 `costMultiplier`**：它是编译期快照，而价格会变；
    * 远端整体失败时拿不到权威倍率，此时**不显示**倍率（不猜）。
    */
@@ -895,13 +894,6 @@ export class LobsteraiAdapter extends LlmAdapter {
     return resolved
   }
 
-  /**
-   * 兼容 0.1.1-rc.2：新版 `LlmRuntime.prepareCall()` 会调用
-   * `registration.adapter.prepareCall(...)`，而本仓库链接的 dsh-llm 副本
-   * 基类尚未提供该方法，缺少时会在每轮请求开始时抛
-   * `registration.adapter.prepareCall is not a function`。
-   * 与 `BuddyAdapter` 同款 shim。
-   */
   async prepareCall(
     provider: string,
     model: string,
@@ -996,6 +988,11 @@ export class LobsteraiAdapter extends LlmAdapter {
       }
     }
 
+    const suspendedUntil = this.options.accountPool?.findAccount?.(currentAccountId)?.suspendedUntil
+    if (suspendedUntil && suspendedUntil > Date.now()) {
+      throw new LlmError(`lobsterai: 账号暂时停用，预计 ${new Date(suspendedUntil).toLocaleString('zh-CN')} 恢复`, 'PERMISSION', { status: 403 })
+    }
+
     // 3. 构造请求体
     const messages = serializeMessages(options.messages, imageUrls)
     if (options.system !== undefined && options.system.length > 0) {
@@ -1024,18 +1021,19 @@ export class LobsteraiAdapter extends LlmAdapter {
     if (options.maxTokens !== undefined) bodyObj.max_tokens = options.maxTokens
     if (options.stop !== undefined && options.stop.length > 0) bodyObj.stop = options.stop
     // 思考等级：仅在调用方显式传入时透传，不主动补档
-    // （buddy 那套「deepseek 系必须补档否则不思考」是针对腾讯后端的实测，
+
     // 未在 LobsterAI 上验证，照搬会造成非法参数 400）。
     if (options.reasoningEffort !== undefined) {
       bodyObj.reasoning_effort = options.reasoningEffort
     }
-    // **不发 prompt_cache_key**：那是腾讯后端的前缀缓存机制，此处未实测支持。
+
     const body = JSON.stringify(bodyObj)
 
     // 4. 发送请求（401/403 时刷新一次凭据后重试）
     let response = await this.send(credential, body, options)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
-      await this.options.refresh()
+      discardResponseBody(response)
+      await this.options.refresh(undefined, 'auth')
       const refreshed = await this.options.resolveCredential(options.model)
       if (refreshed === undefined || refreshed.access_token.length === 0) {
         throw new LlmError('lobsterai: credential expired and refresh failed', 'AUTH', { status: response.status })
@@ -1113,27 +1111,39 @@ export class LobsteraiAdapter extends LlmAdapter {
         lastKind = classifyLobsteraiError(lastStatus, lastText)
       }
 
-      // 用**本轮**的 kind 判断是否该记徽章：只有 Go 里真正 `Cooldown(...)`
-      // 的三类才记（见 `recordsLobsteraiRateLimit` 的说明），且必须记在
-      // **真正失败的那个账号**上 —— currentAccountId 在下面会被推进到下一个账号。
+      // 用**本轮**的 kind 判断是否该记徽章：`recordsLobsteraiRateLimit` 为真的
+      // 类别才记（Go 的 Cooldown 三类 + 本插件新增的 banned/suspended），且必须
+      // 记在**真正失败的那个账号**上 —— currentAccountId 在下面会被推进到下一个账号。
       if (currentAccountId && recordsLobsteraiRateLimit(lastKind)) {
         // 两层取值：优先 `parseRateLimitError` 从错误体里抠出**服务端声明的**
         // 重置时刻；抠不到则用本地兜底。两者都要能落地 ——
         // 若在抠不到时直接跳过记录，UI 上就不会出现任何限流标记，
         // 「重测/重置」按钮也就无从操作。
         const parsed = parseRateLimitError(lastText, options.model)
+        // 临时停用的恢复时刻**只**写在纯文本正文里（「预计于 … (UTC+08:00) 恢复」），
+        // `parseRateLimitError` 的 JSON +「将在 / reset at」口径一个都不满足，
+        // 只会返回 null；不单独解析就会落成 1 小时兜底，徽章显示一个假的
+        // 恢复时刻 —— 比没有徽章更糟（#850）。
+        const suspendedResetAtMs = lastKind === 'suspended'
+          ? parseLobsteraiSuspendedResetAt(lastText)
+          : null
         await this.options.accountPool!.updateModelRateLimit(
           currentAccountId,
           parsed?.modelId ?? options.model,
-          // `parseRateLimitError` 内部要求错误体是 JSON（它 `JSON.parse` 取 msg），
-          // 而部分上游/网关会用**纯文本** 429。此时它返回 null，这里用
-          // 「1 小时后」兜底 —— 与它自己 JSON 路径下的 fallback 同一口径，
-          // 也与本插件「标记只是快照、可主动重测」的语义一致。
-          parsed?.resetTimeMs ?? Date.now() + LOBSTERAI_RATE_LIMIT_FALLBACK_MS,
+          // 三条取值都失败时的兜底：1 小时后，与 `parseRateLimitError` 自己的
+          // JSON fallback 同一口径，也与「标记只是快照、可主动重测」的语义一致。
+          suspendedResetAtMs ?? parsed?.resetTimeMs ?? Date.now() + LOBSTERAI_RATE_LIMIT_FALLBACK_MS,
+          lastKind === 'suspended',
         )
       }
 
       // 无账号池（或策略判定不该轮转）：如实报错，不做换号。
+      //
+      // `banned`（403 封号）与 `suspended`（200 流内临时停用）都由
+      // `shouldRotateLobsteraiAccount` 返回 false：上游按账号主体判定，同批
+      // 同源账号往往被连带停用，逐个试只会把剩下能用的号一起打进风控
+      // （issue #850）。止损判定只保留在那个函数里 —— 2.8.9 曾在这里手写
+      // `if (lastKind === 'banned') throw`，与函数语义分裂，现已删除。
       if (!this.options.accountPool || !shouldRotateLobsteraiAccount(lastKind)) {
         throw buildLobsteraiFailure({
           kind: lastKind, status: lastStatus, text: lastText,
@@ -1191,7 +1201,7 @@ export class LobsteraiAdapter extends LlmAdapter {
         headers,
         body,
         signal: options.signal,
-      })
+      }).then(checkQueuedResponse)
     } catch (error) {
       if (options.signal?.aborted) throw error
       if (isTransportError(error)) {
@@ -1209,12 +1219,6 @@ export class LobsteraiAdapter extends LlmAdapter {
    *    这里靠 `line.slice(5).trim()` 天然兼容两种形态；
    * 2. `reasoning_content` 单独成块（`sse.go:74-76`）；
    * 3. `tool_calls` 按 `index` 合并（首片带 id/name，后续只带 arguments 片段）。
-   *
-   * 额外保留 buddy 适配器里两条实测得出的防坑规则（与厂商无关，属协议层）：
-   * - **`function.name` 只允许非空覆盖**：后续分片带空串 `""`，
-   *   直接覆盖会清空已解析出的工具名 → `unknown tool ""`；
-   * - **`finish_reason` 映射顺序**：`length` / 中途断流 / 参数残缺一律归为
-   *   `max-tokens`，否则 harness 会执行残缺 JSON 参数并污染会话历史。
    */
   private async *consumeSse(
     response: Response,
@@ -1227,10 +1231,6 @@ export class LobsteraiAdapter extends LlmAdapter {
     /**
      * 思考死循环检测（见 `createReasoningLoopDetector`）。命中后丢弃后续
      * reasoning 增量，收尾时发截断后的 block，并让 finish 报 max-tokens。
-     *
-     * 与 buddy 同因：`reasoning_tokens` **计入** `completion_tokens`，思考陷入
-     * 病态重复就把输出额度烧光、正文零产出，而 `finish` 若是 `stop`，UI 上
-     * 完全看不出错误。
      */
     const loopGuard = isReasoningLoopGuardEnabled() ? createReasoningLoopDetector() : undefined
     let loopDetected = false
@@ -1260,6 +1260,7 @@ export class LobsteraiAdapter extends LlmAdapter {
      * 就不发任何 chunk（与「空名字 tool_call」同型修法）。
      */
     const suppressor = createBlankReasoningSuppressor()
+    const proseSuppressor = createBlankReasoningSuppressor()
     const toolCalls = new Map<number, {
       index: number
       text: string
@@ -1344,6 +1345,7 @@ export class LobsteraiAdapter extends LlmAdapter {
           } catch {
             continue
           }
+          throwIfModelQueued(data)
           if (data.error !== undefined) {
             // ⚠️ 必须抛**可分类的** `LobsteraiStreamError`：额度耗尽正是以
             // 这个形态下发的（HTTP 200 + `{error:{message:'免费额度已用完，请升级套餐'}}`），
@@ -1376,11 +1378,12 @@ export class LobsteraiAdapter extends LlmAdapter {
           // 会让 `.length` 在 null 上崩溃，表现为「每轮对话第一帧就报
           // Cannot read properties of null」。
           const deltaContent = delta?.content
-          const textDelta = typeof deltaContent === 'string' && deltaContent.length > 0
+          const rawTextDelta = typeof deltaContent === 'string' && deltaContent.length > 0
             ? deltaContent
             : (!gotAnyContent && typeof choice?.message?.content === 'string' ? choice.message.content : undefined)
+          if (typeof deltaContent === 'string' && deltaContent.length > 0) gotAnyContent = true
+          const textDelta = rawTextDelta === undefined ? undefined : proseSuppressor.feed(rawTextDelta)
           if (textDelta !== undefined && textDelta.length > 0) {
-            if (typeof deltaContent === 'string' && deltaContent.length > 0) gotAnyContent = true
             let block = blocks.find(candidate => candidate.kind === 'text')
             if (block === undefined) {
               block = { index: nextIndex++, kind: 'text', text: '' }
@@ -1451,9 +1454,9 @@ export class LobsteraiAdapter extends LlmAdapter {
             const fragment = call.function?.arguments ?? ''
             block.text += fragment
             // ⚠️ **名称为空前不发射任何 chunk**（与 `openai-compat.ts` /
-            // `buddy-adapter.ts` 同因同修）。只跳过收尾的 `block-end` 不够 ——
+
             // `BlockAssembler` 会把没有 block-end 的 partial 也组装成
-            // `name:''`，污染会话后让腾讯系端点以 400 code 11133 拒绝之后每一次请求。
+
             if (!block.announced) {
               if (!hasUsableToolName(block.name)) continue
               block.announced = true
@@ -1478,7 +1481,7 @@ export class LobsteraiAdapter extends LlmAdapter {
           }
           if (data.usage) {
             const promptTokens = data.usage.prompt_tokens ?? 0
-            // 缓存命中字段有多处来源，取首个有值的（与 buddy 侧同口径）。
+
             const cachedTokens = data.usage.prompt_tokens_details?.cached_tokens
               ?? data.usage.prompt_cache_hit_tokens
               ?? 0
@@ -1514,6 +1517,7 @@ export class LobsteraiAdapter extends LlmAdapter {
         }
       }
     } finally {
+      await reader.cancel().catch(() => {})
       reader.releaseLock()
     }
 
@@ -1600,10 +1604,12 @@ export class LobsteraiAdapter extends LlmAdapter {
       const cleaned = stripCourseLeakIfEnabled(truncated)
       // ⚠️ 归位后正文可能为空串 —— 空块会污染会话，且 DSH 的
       // `EMPTY_RESPONSE` 契约禁止产出空内容块。思考段已归位，故仍有产出。
-      if (cleaned !== '') {
+      if (cleaned.trim() !== '') {
         blockCount += 1
         emittedProse = cleaned
         yield { type: 'block-end', index: textBlock.index, block: { type: 'text', text: cleaned } }
+      } else {
+        yield { type: 'block-end', index: textBlock.index, block: { type: 'text', text: '' } }
       }
     }
     const reasoningBlock = blocks.find(block => block.kind === 'reasoning')
@@ -1651,10 +1657,6 @@ export class LobsteraiAdapter extends LlmAdapter {
       && isProseTruncatedByStopString(emittedProse)
     /**
      * 思考死循环是否**是唯一的产出**（无正文、无工具调用）。
-     *
-     * ⚠️ 与 `buddy-adapter.ts` 同因同修（Gitee !IKIZNK）：只有该步没有可见产出
-     * 时才报 `error` —— `error` 路径不落 `assistant/message`，有正文/工具调用时
-     * 报它会把可见内容丢掉。实测守卫命中 25 例全部只有思考。
      */
     const reasoningLoopIsSoleOutput = loopDetected
       && emittedProse === ''
@@ -1697,9 +1699,6 @@ export class LobsteraiAdapter extends LlmAdapter {
  *
  * 安全性：`name` **纯属展示** —— DSH 的选择与持久化只用 `id`
  * （`selectionOf` 返回 `model: model.id`），故附加价格不会污染会话。
- *
- * 形态差异：本 provider 的 `costMultiplier` 是**裸数字**（`0.05`），
- * 展示时补 `x` 前缀（buddy 系远端给的字符串本身已带 `x`）。
  */
 function displayNameFor(model: LobsteraiRemoteModel): string {
   if (model.costMultiplier === undefined) return model.name
@@ -1716,7 +1715,7 @@ function displayNameFor(model: LobsteraiRemoteModel): string {
  */
 export function registerLobsteraiLlm(ctx: Context, options: LobsteraiAdapterOptions): LobsteraiAdapter {
   const product = options.product ?? LOBSTERAI
-  const adapter = new LobsteraiAdapter(options)
+  const adapter = withQueueAccountRotation(product.id, options, scoped => new LobsteraiAdapter(scoped))
   registerAdapterIdempotent(ctx.llm, [product.id], adapter)
   // 返回实例：Channel Pack「显示列表」需要 `listAllModels()`（不受黑名单影响、
   // 带最终展示名/倍率）。`ctx.llm` 不透传自定义方法，须由调用方持有引用。

@@ -1,5 +1,5 @@
 /**
- * 「每日首次启动自动签到」—— 开关、当日记录与执行体。
+ * 「每日自动签到」—— 开关、当日记录与执行体。
  *
  * ## 它做什么
  *
@@ -43,16 +43,6 @@
  *
  * ## ⚠️ 不支持的渠道怎么判：**不建第二份能力名单**
  *
- * 「哪些渠道能签到」的权威是客户端的 `credits-capabilities.js`（12 个渠道逐项
- * 登记）。在本模块再抄一份必然漂移（本仓库已有「两份名单漂移」的真实缺陷）。
- * 故判据交给 `credits.claimAll` 自己：cline / raccoon / **workbuddy** 三条分支
- * **不发任何上游请求**就返回「不支持每日签到」，本模块把这类错误计为**跳过**，
- * 既不算失败也不重试。
- *
- * ⚠️ 其中 **workbuddy 的那条守卫是本功能先补上的**：此前它会落到 buddy 产品
- * 分支、真去发必然失败的签到请求（客户端从不调用它，是因为能力表写着 false，
- * 所以这个洞一直没被触发）。补上之后，「调用即判定」这条规则才真正安全。
- *
  * ## ⚠️「调用即判定」管不到的一类：签到**有代价**的渠道
  *
  * zcode 有签到，但每次领取都要现场产阿里云 captcha（web 版会拉起 headful
@@ -61,7 +51,7 @@
  * 在调 `claim` **之前**生效（详见那里的说明与维护口径）。用户仍可手动签到。
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { QODER_BILLING_UTC_OFFSET_MS } from './model-queue.js'
@@ -74,7 +64,7 @@ import type { RpcCreditsClaimAllResponse, RpcUsageAutoCheckinState } from './typ
 /** 独立文档的文件名（与 state.json / ui-preferences.json 同目录）。 */
 export const AUTO_CHECKIN_FILE = 'auto-checkin.json'
 
-const SCHEMA = 'dsh-codearts-auth/auto-checkin/v1'
+const SCHEMA = 'channel-pack/auto-checkin/v1'
 
 /**
  * 文档内容。
@@ -99,6 +89,8 @@ export interface AutoCheckinDoc {
   lastAt: number
   /** 逐渠道结果（顺序即遍历顺序）；空数组 = 没有可展示的逐渠道信息。 */
   channels: Array<{ provider: string; text: string }>
+  /** Completed billing-day coverage by provider; partial rounds must not block other providers. */
+  providerDates?: Record<string, string>
   /**
    * 用户点过「关闭」的那一轮（存的是那一刻的 `lastAt`）。
    *
@@ -138,6 +130,13 @@ function sanitizeChannels(raw: unknown): Array<{ provider: string; text: string 
   return out
 }
 
+function sanitizeProviderDates(raw: unknown): Record<string, string> | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  return Object.fromEntries(Object.entries(raw).filter(([provider, date]) =>
+    /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(provider) && typeof date === 'string' && DATE_RE.test(date))
+    .slice(0, MAX_CHANNEL_ENTRIES))
+}
+
 /**
  * 归一化文档：非法值一律回落默认值（**不抛错**）。
  *
@@ -151,6 +150,7 @@ export function sanitizeAutoCheckin(raw: unknown): AutoCheckinDoc {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ...DEFAULT_AUTO_CHECKIN }
   const record = raw as Record<string, unknown>
   const ms = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0)
+  const providerDates = sanitizeProviderDates(record.providerDates)
   return {
     // ⚠️ **只有显式 `false` 才算关闭**（默认是打开的，见 `AutoCheckinDoc.enabled`）：
     // 写成 `=== true` 会让旧文档（没有该字段）与脏数据把开关静默关掉，与
@@ -161,6 +161,7 @@ export function sanitizeAutoCheckin(raw: unknown): AutoCheckinDoc {
     lastResult: typeof record.lastResult === 'string' ? record.lastResult : '',
     lastAt: ms(record.lastAt),
     channels: sanitizeChannels(record.channels),
+    ...(providerDates === undefined ? {} : { providerDates }),
     dismissedRunAt: ms(record.dismissedRunAt),
   }
 }
@@ -184,6 +185,24 @@ export const DSH_CHANNEL_PACK_AUTO_CHECKIN_DELAY_MS = 'DSH_CHANNEL_PACK_AUTO_CHE
 export const AUTO_CHECKIN_DELAY_MS = 30_000
 
 /**
+ * 常驻进程的跨天巡检间隔（毫秒，默认 2.5 小时）。
+ *
+ * 启动补跑只覆盖「当天第一次启动」；独立服务会连续运行多天，必须有跨天触发点。
+ * 巡检只做日期比较，真正的判断与在飞去重都在 `runIfDue()` 里，成本可以忽略；
+ * 过零点后最多晚 2.5 小时签到。
+ */
+export const AUTO_CHECKIN_TICK_MS = 150 * 60 * 1000
+
+/**
+ * 今天尝试过、但没有任何渠道能证明「今天已被处理」时的重试间隔下限（毫秒）。
+ *
+ * 失败（凭据过期 / 网络）时 `runIfDue()` 不记 `lastDate`，会随巡检自然重试。
+ * 该值是**下限保护**：巡检间隔（默认 2.5 小时）不小于它时不生效；只有巡检被
+ * 自定义调小到 1 小时以内时，才用它拦住「每 15 分钟打一轮上游」的高频重试。
+ */
+export const AUTO_CHECKIN_RETRY_MS = 60 * 60 * 1000
+
+/**
  * 读延迟配置。
  *
  * ⚠️ 不能写成 `Number(env.X) || 默认值`：`0` 是**合法**值（立刻执行），
@@ -203,7 +222,7 @@ export type AutoCheckinStoreKind = 'file' | 'memory'
 /** 文档读写接口（同步读、异步写，与 `BadgePreferenceStore` 同款约定）。 */
 export interface AutoCheckinStore {
   readonly kind: AutoCheckinStoreKind
-  /** 载入文档；不存在 / 损坏 / 字段非法时返回默认值。 */
+  /** 载入文档；不存在时返回默认值，读取或解析失败时关闭自动签到。 */
   load(): AutoCheckinDoc
   /** 整份写入（原子写）。 */
   save(doc: AutoCheckinDoc): Promise<void>
@@ -232,15 +251,15 @@ class FileAutoCheckinStore implements AutoCheckinStore {
 
   load(): AutoCheckinDoc {
     try {
-      if (!existsSync(this.path)) return { ...DEFAULT_AUTO_CHECKIN }
-      return sanitizeAutoCheckin(JSON.parse(readFileSync(this.path, 'utf-8')) as unknown)
+      const raw: unknown = JSON.parse(readFileSync(this.path, 'utf-8'))
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('自动签到配置必须是对象')
+      }
+      return sanitizeAutoCheckin(raw)
     } catch (error) {
-      // 损坏时回落默认值而不是抛错：这是后台任务，读不到文档不该让插件起不来。
-      // ⚠️ 默认值现在是「**打开**」（见 `DEFAULT_AUTO_CHECKIN`），所以回落的后果
-      // 是「今天照常自动签到」，不是「不签」。早先这里写的是「= 开关关闭」，
-      // 那是默认值翻转前的旧语义 —— 留着会把排障引到反方向。
-      this.logger?.warn(`[channel-pack] 读取 ${this.path} 失败，自动签到按默认设置（开启）处理: ${String(error)}`)
-      return { ...DEFAULT_AUTO_CHECKIN }
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { ...DEFAULT_AUTO_CHECKIN }
+      this.logger?.warn(`[channel-pack] 读取 ${this.path} 失败，自动签到已关闭: ${String(error)}`)
+      return { ...DEFAULT_AUTO_CHECKIN, enabled: false }
     }
   }
 
@@ -254,6 +273,7 @@ class FileAutoCheckinStore implements AutoCheckinStore {
       lastResult: doc.lastResult,
       lastAt: doc.lastAt,
       channels: doc.channels,
+      ...(doc.providerDates === undefined ? {} : { providerDates: doc.providerDates }),
       dismissedRunAt: doc.dismissedRunAt,
     }, null, 2), 'utf-8')
     renameSync(tmp, this.path)
@@ -307,9 +327,6 @@ function emptyTotals(): RunTotals {
 }
 
 /**
- * 「不支持每日签到」的判据：`credits.claimAll` 对 cline / raccoon / workbuddy
- * 返回的**显式**错误文案（这三条分支都不发上游请求）。
- *
  * ⚠️ 兜底认 `unsupported provider`：那是 `productById` 找不到产品时的文案，
  * 语义同样是「这个渠道没有可用的签到实现」，计成失败只会制造假警报。
  * ⚠️ 判据必须**窄**：只匹配这两个短语，不要泛化成「含 unsupported」之类，
@@ -323,10 +340,6 @@ export function isUnsupportedCheckin(message: string): boolean {
  * ⚠️ **自动签到不适合**的渠道：领取过程需要**用户在场 / 外部程序**。
  *
  * ## 为什么不靠「错误文案」判（真实缺陷，2026-10-02 审查 PR !33 定位）
- *
- * 本文件原先的规则是「判据交给 `credits.claimAll` 自己：不支持的渠道会
- * **不发上游请求**就返回错误」。那对 cline / raccoon / workbuddy 成立 ——
- * 它们的守卫在 `claimAll` 里，返回前一个请求都没发。
  *
  * 但**漏了一类**：zcode **有**签到，只是每次领取都要现场产一个阿里云
  * captcha param（`channel-pack-rpc.ts` 的 zcode 分支无条件调 `zcode.mintCaptcha`）。
@@ -369,9 +382,11 @@ export function describeRun(totals: RunTotals): string {
 }
 
 /**
- * 这一轮该不该把「今天」记为已跑。
+ * Whether this round contains any evidence of today's coverage.
  *
- * 判据：**至少有一个账号能证明「今天这一轮已被处理」**（`coversToday > 0`）才记。
+ * At least one account must prove coverage. The executor additionally checks
+ * every provider: one successful provider cannot cover another provider whose
+ * daily campaign has not refreshed yet (#824/#948).
  *
  * ⚠️⚠️ **为什么不能看 `claimed + alreadyClaimed`**（真实缺陷，2026-10-02 审查
  * PR !33 定位）：那两项里混着「**刷新前那一轮**」的痕迹。Qoder 的活动每日
@@ -386,8 +401,8 @@ export function describeRun(totals: RunTotals): string {
  * - 跑完但**没有一条能证明今天**（例如只有 Qoder 且赶在 10:00 之前）——
  *   同理不记，当天稍后还有机会；
  * - 一个渠道都没跑（全被跳过）：没有意义，不记。
- * 反之「有成功也有失败」要记：否则一个坏账号会让插件每次启动都把好账号再领一遍
- * （虽然幂等，但白白多发请求）。
+ * Successful providers are remembered independently so retries do not repeat
+ * their upstream claims while another provider is still incomplete.
  */
 export function shouldMarkToday(totals: RunTotals): boolean {
   return totals.coversToday > 0
@@ -458,6 +473,9 @@ export interface AutoCheckinDeps {
   delayMs?: number
   /** 排定延迟执行（注入以便单测零等待）。返回值交给 `stop()` 取消。 */
   schedule?(fn: () => void, ms: number): { cancel(): void }
+  /** 跨天巡检间隔，0 表示关闭。 */
+  tickMs?: number
+  scheduleTick?(fn: () => void, ms: number): { cancel(): void }
   warn?(message: string): void
 }
 
@@ -492,6 +510,10 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
   let inflight: Promise<void> | null = null
   let pending: { cancel(): void } | null = null
 
+  let tick: { cancel(): void } | null = null
+  // Attempt time also covers failures that intentionally do not mark today.
+  let lastAttemptAt = doc.lastAt
+
   const today = (): string => utc8DateString(now())
 
   function state(): RpcUsageAutoCheckinState {
@@ -509,6 +531,8 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
   }
 
   async function performRun(): Promise<void> {
+    lastAttemptAt = now()
+    const runDate = today()
     const totals = emptyTotals()
     let providers: string[] = []
     try {
@@ -518,14 +542,19 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
       deps.warn?.(`[channel-pack] 自动签到：读取账号池失败，本次跳过: ${String(error)}`)
       return
     }
-    const channels: Array<{ provider: string; text: string }> = []
+    const providerDates = Object.fromEntries(Object.entries(doc.providerDates ?? {})
+      .filter(([, date]) => date === runDate))
+    const channels = new Map<string, string>(doc.lastAt > 0 && utc8DateString(doc.lastAt) === runDate
+      ? doc.channels.map(entry => [entry.provider, entry.text]) : [])
+    const unsupported = new Set<string>()
     for (const provider of providers) {
+      if (providerDates[provider] === runDate) continue
       // ⚠️ 排除表先于**任何**上游请求生效（见 isAutoCheckinExcluded 的说明）：
       // zcode 的代价发生在**调用期间**（拉起浏览器产 captcha），事后再判断已经
       // 太晚 —— 必须在调 `claim` 之前就把它摘掉。
       if (isAutoCheckinExcluded(provider)) {
         totals.skipped += 1
-        channels.push({ provider, text: '需手动签到' })
+        channels.set(provider, '需手动签到')
         continue
       }
       let result: BadgeRpcResult<RpcCreditsClaimAllResponse>
@@ -533,7 +562,7 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
         result = await deps.claim(provider)
       } catch (error) {
         totals.errors += 1
-        channels.push({ provider, text: '出错' })
+        channels.set(provider, '出错')
         deps.warn?.(`[channel-pack] 自动签到：${provider} 调用异常: ${String(error)}`)
         continue
       }
@@ -541,18 +570,19 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
         const message = typeof result.error?.message === 'string' ? result.error.message : ''
         if (isUnsupportedCheckin(message)) {
           totals.skipped += 1
-          channels.push({ provider, text: '无签到接口' })
+          channels.set(provider, '无签到接口')
+          unsupported.add(provider)
           continue
         }
         totals.errors += 1
-        channels.push({ provider, text: '出错' })
+        channels.set(provider, '出错')
         deps.warn?.(`[channel-pack] 自动签到：${provider} 失败: ${message || '未知错误'}`)
         continue
       }
       totals.providers += 1
       const summary = result.value?.summary
       if (summary === undefined) {
-        channels.push({ provider, text: '无可领' })
+        channels.set(provider, '无可领')
         continue
       }
       totals.claimed += summary.claimed
@@ -568,25 +598,24 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
       // ⚠️ 记账口径**只认**这一项：渠道用 `coversToday` 自己声明「这条痕迹是不是
       // 今天这一轮的」。缺省回落到 `claimed + alreadyClaimed`，是为了兼容尚未
       // 上报该字段的旧响应（缺字段 ≠ 0，否则整轮会被判成「什么都没证明」）。
-      totals.coversToday += summary.coversToday ?? (summary.claimed + summary.alreadyClaimed)
-      channels.push({ provider, text: describeChannel(summary) })
+      const covered = summary.coversToday ?? (summary.claimed + summary.alreadyClaimed)
+      totals.coversToday += covered
+      if (covered > 0 && summary.failed === 0
+        && covered >= summary.claimed + summary.alreadyClaimed) providerDates[provider] = runDate
+      channels.set(provider, describeChannel(summary))
     }
 
-    if (!shouldMarkToday(totals)) {
-      // ⚠️ 刻意**不写** lastDate：让「凭据还没续上 / 网络不通 / 赶在渠道刷新前
-      // 跑的那一轮」能在下次启动重试，而不是当天就此放弃（判据见 shouldMarkToday）。
-      deps.warn?.(
-        `[channel-pack] 自动签到未记入今日（下次启动会重试）：${describeRun(totals)}`,
-      )
-      return
-    }
+    const complete = Object.keys(providerDates).length > 0 && providers.every(provider =>
+      isAutoCheckinExcluded(provider) || unsupported.has(provider) || providerDates[provider] === runDate)
 
     doc = {
       ...doc,
-      lastDate: today(),
+      lastDate: complete ? runDate : '',
       lastResult: describeRun(totals),
       lastAt: now(),
-      channels,
+      channels: providers.flatMap(provider => channels.has(provider)
+        ? [{ provider, text: channels.get(provider)! }] : []),
+      providerDates,
       // ⚠️ 新一轮跑完要**清掉上一次的「已关闭」标记**：否则用户关过一次后，
       // 明天的新结果会被旧标记静默藏住（`dismissed` 的判据是 lastAt 相等）。
       dismissedRunAt: 0,
@@ -597,7 +626,7 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
       // 写盘失败 ⇒ 今天可能再跑一次（幂等，代价是多发一轮请求），如实告警。
       deps.warn?.(`[channel-pack] 自动签到结果写入失败（今天可能重复触发一次）: ${String(error)}`)
     }
-    deps.warn?.(`[channel-pack] 自动签到完成（${today()}）：${doc.lastResult}`)
+    deps.warn?.(`[channel-pack] 自动签到${complete ? '完成' : '尚未全部覆盖（稍后重试未完成渠道）'}（${runDate}）：${doc.lastResult}`)
   }
 
   function runIfDue(): Promise<void> {
@@ -627,7 +656,7 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
       return state()
     },
     start() {
-      if (pending !== null) return
+      if (pending !== null || tick !== null) return
       const ms = deps.delayMs ?? autoCheckinDelayMs()
       const fire = (): void => {
         pending = null
@@ -636,9 +665,23 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
       // 延迟为 0 = 立刻跑（单测的默认形态，也是用户把环境变量设成 0 时的语义）。
       if (ms <= 0) {
         fire()
-        return
+      } else {
+        pending = (deps.schedule ?? defaultSchedule)(fire, ms)
       }
-      pending = (deps.schedule ?? defaultSchedule)(fire, ms)
+      // 独立服务会常驻多天：启动补跑只覆盖「当天第一次启动」，跨天必须有巡检，
+      // 否则过了零点就再没有触发点（2026-10-27 实测：进程从 10-25 起未重启，
+      // 10-26 的记录是手动点的，10-27 一整天没有自动签到）。
+      // 开关 / 今天是否已跑 / 在飞去重都收敛在 `runIfDue()`；这里只多做一层
+      // 失败退避下限，拦住「巡检被调小后高频打上游」的情况。
+      const tickMs = deps.tickMs ?? AUTO_CHECKIN_TICK_MS
+      if (tickMs > 0) {
+        tick = (deps.scheduleTick ?? defaultScheduleTick)(() => {
+          if (doc.lastDate !== '' && doc.lastDate === today()) return
+          const attemptedToday = lastAttemptAt > 0 && utc8DateString(lastAttemptAt) === today()
+          if (attemptedToday && now() - lastAttemptAt < AUTO_CHECKIN_RETRY_MS) return
+          void runIfDue()
+        }, tickMs)
+      }
     },
     runIfDue,
     async dismiss() {
@@ -655,6 +698,8 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
     stop() {
       pending?.cancel()
       pending = null
+      tick?.cancel()
+      tick = null
     },
   }
 }
@@ -669,4 +714,14 @@ function defaultSchedule(fn: () => void, ms: number): { cancel(): void } {
   const timer = setTimeout(fn, ms)
   timer.unref?.()
   return { cancel: () => clearTimeout(timer) }
+}
+/**
+ * 默认跨天巡检排定：`setInterval` + `unref()`。
+ *
+ * `unref()` 的理由同 `defaultSchedule`：巡检定时器不能拖住宿主进程退出。
+ */
+function defaultScheduleTick(fn: () => void, ms: number): { cancel(): void } {
+  const timer = setInterval(fn, ms)
+  timer.unref?.()
+  return { cancel: () => clearInterval(timer) }
 }

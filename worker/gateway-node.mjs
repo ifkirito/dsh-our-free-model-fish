@@ -32,9 +32,17 @@
  *                        refusal arriving after the head is carried in-stream
  *                        as an error frame. Default 15, 0 = off.
  *   HOST                 bind address, default 127.0.0.1 — keep it behind a
- *                        reverse proxy (Nginx); binding a public interface
- *                        would also make the X-Forwarded-For IP below spoofable
+ *                        reverse proxy (Nginx); forwarded headers are only
+ *                        honored from trusted proxy peers
  *   PORT                 default 17788
+ *   TRUST_PROXY_HOPS     number of trusted reverse proxies in front of this
+ *                        process (default 1 for local Nginx; 2 for CF -> Nginx;
+ *                        0 disables forwarded headers). Client IPs are read
+ *                        that many hops from the right of X-Forwarded-For
+ *   TRUSTED_PROXIES      optional comma-separated proxy peer IPs allowed to set
+ *                        forwarded headers (default: loopback addresses only)
+ *   TRUST_CF_CONNECTING_IP optional "1" to trust CF-Connecting-IP from a
+ *                        trusted proxy peer (default 0)
  *   RATE_LIMIT_PER_MINUTE  per-IP fixed-window limit, default 60, 0 = off
  *   RATE_LIMIT_PER_DAY   per-IP per-day cap, default 1000, 0 = off
  *   CONCURRENCY_PER_IP   per-IP in-flight chat turns, default 5, 0 = off
@@ -90,7 +98,7 @@ import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import perfHooks from 'node:perf_hooks'
 import gateway from './worker.js'
-import { createAuthGate } from './auth-github.mjs'
+import { createAuthGate, createClientIpResolver } from './auth-github.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
@@ -295,7 +303,7 @@ const ENTRY_JS = () => {
  * offline suite can drive the exact process a deployment would run.
  *
  * @param {object} hostEnv - the environment (see the module note)
- * @param {{authFetch?: Function}} [options] - `authFetch` is the test seam for
+ * @param {{authFetch?: Function, authNow?: Function}} [options] - `authFetch` is the test seam for
  *   the GitHub calls the authorization gate makes; production leaves it unset
  *   and the gate uses the global fetch.
  * @returns {http.Server}
@@ -323,7 +331,8 @@ export function createGatewayServer(hostEnv = {}, options = {}) {
   // ── GitHub authorization gate + per-account ceilings ────────────────────────
   // The gate is the lane's real door (see auth-github.mjs); the ceilings below
   // bound one account however many IPs a shared token travels from.
-  const auth = createAuthGate(env, { storePath: env.USER_STORE_PATH || path.join(here, 'users.json'), fetchImpl: options.authFetch })
+  const clientIpOf = createClientIpResolver(env)
+  const auth = createAuthGate(env, { storePath: env.USER_STORE_PATH || path.join(here, 'users.json'), fetchImpl: options.authFetch, now: options.authNow, clientIpOf })
   const tokenMinute = buildRateLimiter(Number.parseInt(env.TOKEN_RATE_LIMIT_PER_MINUTE ?? String(perMinute), 10), 60_000)
   const tokenDay = buildRateLimiter(Number.parseInt(env.TOKEN_RATE_LIMIT_PER_DAY ?? String(perDay), 10), DAY_MS)
   const tokenConcLimit = (() => { const n = Number.parseInt(env.TOKEN_CONCURRENCY_PER_USER ?? String(concLimit), 10); return Number.isFinite(n) ? n : concLimit })()
@@ -419,12 +428,6 @@ export function createGatewayServer(hostEnv = {}, options = {}) {
 
   analytics.load(statsPath)
 
-  const clientIpOf = req => {
-    const forwarded = req.headers['x-forwarded-for']
-    if (typeof forwarded === 'string' && forwarded !== '') return forwarded.split(',')[0].trim()
-    return req.socket?.remoteAddress ?? 'unknown'
-  }
-
   const json = (res, status, payload) => {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
     res.end(JSON.stringify(payload))
@@ -508,6 +511,27 @@ export function createGatewayServer(hostEnv = {}, options = {}) {
       let concReleased = false
       let releaseConc = () => {}
 
+      // A client can walk away at any point, and two of those windows are long:
+      // the rate-limiter awaits during admission, and the `await gateway.fetch`
+      // that lasts until the relay sends its headers. Registering the cleanup
+      // only after the fetch resolves means neither window releases the slot,
+      // so the per-IP and per-account counters ratchet up until a restart and
+      // every later turn is refused with 429 (#680). The listener therefore
+      // goes on before anything can await, and it drives the AbortController
+      // that the upstream fetch actually receives.
+      let clientGone = false
+      let upstreamStream = null
+      const clientAbort = new AbortController()
+      const onClientGone = () => {
+        if (clientGone) return
+        clientGone = true
+        stopKeepalive()
+        releaseConc()
+        try { clientAbort.abort() } catch { /* already aborted */ }
+        try { upstreamStream?.destroy() } catch { /* the client is gone either way */ }
+      }
+      res.on('close', onClientGone)
+
       try {
         const bodyText = req.method === 'POST' || req.method === 'PUT' ? Buffer.concat(chunks).toString('utf8') : ''
         const isChat = req.method === 'POST' && url.pathname.endsWith('/chat/completions')
@@ -541,6 +565,10 @@ export function createGatewayServer(hostEnv = {}, options = {}) {
             }
           }
         }
+
+        // A caller that left while the limiters were still answering must not
+        // take a slot it will never hand back.
+        if (clientGone) return
 
         // ── concurrency gates on chat turns: check both, then take both ────
         // Per-IP first, then the per-account ceiling a shared token cannot
@@ -578,17 +606,19 @@ export function createGatewayServer(hostEnv = {}, options = {}) {
           }
         }
 
-        // The gateway counts rate-limit keys off `cf-connecting-ip`; behind the
-        // reverse proxy the client IP arrives on X-Forwarded-For. Trusting that
-        // header is safe only while HOST stays loopback (see the module note).
+        // The gateway core counts rate-limit keys off `cf-connecting-ip`.
+        // Always overwrite it with the verified `clientIp` so a spoofed
+        // incoming header cannot bypass the core's per-IP limiters.
         const headers = new Headers(req.headers)
-        if (typeof req.headers['x-forwarded-for'] === 'string' && req.headers['x-forwarded-for'] !== '') {
-          headers.set('cf-connecting-ip', req.headers['x-forwarded-for'].split(',')[0].trim())
-        }
+        headers.set('cf-connecting-ip', clientIp)
         const request = new Request('http://127.0.0.1' + (req.url ?? '/'), {
           method: req.method,
           headers,
           body: req.method === 'POST' || req.method === 'PUT' ? bodyText : undefined,
+          // Ties the core's upstream call to the client connection: when the
+          // caller disappears the relay connection is torn down too, instead of
+          // staying open and billing capacity for an answer nobody will read.
+          signal: clientAbort.signal,
         })
         const response = await gateway.fetch(request, { ...env, RATE_LIMITER: env.RATE_LIMITER ?? limiters.RATE_LIMITER, DAILY_LIMITER: env.DAILY_LIMITER ?? limiters.DAILY_LIMITER }, {
           waitUntil() {},
@@ -615,6 +645,9 @@ export function createGatewayServer(hostEnv = {}, options = {}) {
         })
 
         const scanner = createUsageScanner()
+        // The caller left while the relay was still thinking: nothing to write
+        // to, and the slot has already been given back by `onClientGone`.
+        if (clientGone) { releaseConc(); return }
         if (!earlySent) {
           res.writeHead(response.status, (() => { const out = {}; response.headers.forEach((v, n) => { out[n] = v }); return out })())
         }
@@ -638,6 +671,7 @@ export function createGatewayServer(hostEnv = {}, options = {}) {
           return
         }
         const upstream = Readable.fromWeb(response.body)
+        upstreamStream = upstream
         upstream.on('data', chunk => {
           const text = chunk.toString('utf8')
           res.write(text)
@@ -656,11 +690,14 @@ export function createGatewayServer(hostEnv = {}, options = {}) {
           releaseConc()
           try { res.destroy() } catch { /* client already gone */ }
         })
-        res.on('close', () => { stopKeepalive(); if (!res.writableEnded) releaseConc() })
       } catch (error) {
         // The gates may already be holding this request's slots; a thrown
         // gateway call is exactly the path that used to leak them.
         releaseConc()
+        // A cancellation is not a server fault: the abort this gateway itself
+        // raised is the expected way out, so it must not be logged as one or
+        // counted as a 500 the caller asked for.
+        if (clientGone) return
         analytics.record({ hash: ipHash, chat: req.method === 'POST' && url.pathname.endsWith('/chat/completions'), status: 500, tokensIn: 0, tokensOut: 0, model: null, rejected: true })
         if (earlySent) emitInStreamError({ error: { message: 'gateway request failed' } })
         else {
@@ -677,6 +714,10 @@ export function createGatewayServer(hostEnv = {}, options = {}) {
   // server carries it so a test can close both, and so callers can read the
   // same counts /stats-data reports.
   server.authGate = auth
+  server.once('close', () => {
+    clearInterval(loopSampler)
+    loopDelay.disable()
+  })
   return server
 }
 

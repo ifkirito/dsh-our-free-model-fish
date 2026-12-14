@@ -20,6 +20,7 @@
  * Run: node scripts/projection-test.mjs
  */
 
+import { fromOpenAiMessages } from '../src/core/completion.js'
 import { repairToolPairing, toChatMessages, toClaudeMessages, toResponseInput } from '../src/messages.js'
 
 let failures = 0
@@ -288,6 +289,66 @@ console.log('\n=== 8. parallel image results stay adjacent (#112) ===')
   check('mixed wrapper text cannot interrupt chat results', toChatMessages(repairToolPairing(mixed)).map(row => row.role), ['assistant', 'tool', 'tool', 'user'])
   check('mixed wrapper text is preserved once', JSON.stringify(toChatMessages(repairToolPairing(mixed))).split('keep this note').length - 1, 1)
   check('mixed wrapper text cannot interrupt Responses outputs', toResponseInput(repairToolPairing(mixed)).map(row => row.type), ['function_call', 'function_call', 'function_call_output', 'function_call_output', 'message'])
+}
+
+
+// Chat forwarding must retain the caller's previous reasoning through tool results.
+for (const reasoning of ['previous reasoning', '']) {
+  const messages = [
+    { role: 'user', content: 'read a file' },
+    { role: 'assistant', content: null, reasoning_content: reasoning, tool_calls: [{ id: 'a', type: 'function', function: { name: 'read', arguments: '{"path":"owned.txt"}' } }] },
+    { role: 'tool', tool_call_id: 'a', content: 'file contents' },
+    { role: 'assistant', content: 'done', reasoning_content: reasoning },
+  ]
+  const projected = toChatMessages(repairToolPairing(fromOpenAiMessages({ messages }, false, 'reflection/beam-free')))
+  check('forwarding retains explicit reasoning, including empty strings', projected, messages)
+}
+for (const reasoning of [undefined, null, 4, {}]) {
+  const messages = [{ role: 'user', content: 'hello', reasoning_content: 'user field' }, { role: 'assistant', content: 'reply', reasoning_content: reasoning }]
+  check('forwarding does not invent reasoning or accept other roles/invalid values', toChatMessages(fromOpenAiMessages({ messages }, false, 'model')), [{ role: 'user', content: 'hello' }, { role: 'assistant', content: 'reply' }])
+}
+check('internal reasoning blocks are not exposed as Chat text', toChatMessages([{ role: 'assistant', content: [{ type: 'reasoning', text: 'internal' }, { type: 'text', text: 'visible' }] }]), [{ role: 'assistant', content: 'visible' }])
+
+// An assistant turn whose visible answer is empty but whose reasoning is kept:
+// dropping the whole message here erased the promised reasoning_content.
+{
+  const onlyReasoning = [
+    { role: 'user', content: [{ type: 'text', text: 'q' }] },
+    { role: 'assistant', reasoning_content: 'thinking...', content: [{ type: 'text', text: '' }] },
+    { role: 'user', content: [{ type: 'text', text: 'and?' }] },
+  ]
+  const projected = toChatMessages(onlyReasoning, resolveImage, [])
+  check('an assistant turn with only reasoning_content still reaches the wire', projected, [
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: null, reasoning_content: 'thinking...' },
+    { role: 'user', content: 'and?' },
+  ])
+}
+
+// The reasoning-only turn has to survive the repair too — it runs before the
+// projection on the real dispatch path, so dropping it here erased the
+// reasoning before toChatMessages ever saw it (#976 only guarded the projection).
+{
+  const onlyReasoning = [
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: '', reasoning_content: 'thinking...' },
+    { role: 'user', content: 'and?' },
+  ]
+  check('the pairing repair keeps a reasoning-only turn', repairToolPairing(onlyReasoning).length, 3)
+
+  const reasoningWithDeadCall = [
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'thought' }, callBlock('call_gone')] },
+    { role: 'user', content: 'and?' },
+  ]
+  const repaired = repairToolPairing(reasoningWithDeadCall)
+  check('the repair drops the dead call but keeps the reasoning block', repaired[1], {
+    role: 'assistant', content: [{ type: 'reasoning', text: 'thought' }],
+  })
+
+  // An empty turn with no reasoning must still go: the repair's original job.
+  check('a turn with no text, calls or reasoning is still dropped',
+    repairToolPairing([{ role: 'user', content: 'q' }, { role: 'assistant', content: '' }, { role: 'user', content: 'a' }]).length, 2)
 }
 
 console.log(failures === 0 ? '\nall projection checks passed' : `\n${failures} projection check(s) failed`)

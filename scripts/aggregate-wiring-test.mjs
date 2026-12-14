@@ -42,6 +42,15 @@ const checkThat = (name, condition, detail = '') => {
   console.log(`${condition ? 'ok  ' : 'FAIL'} ${name}${condition ? '' : ` — ${detail}`}`)
 }
 
+/** Text visible in either a legacy string or the kernel's typed content blocks. */
+const wireText = content => {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map(block => typeof block === 'string' ? block : typeof block?.text === 'string' ? block.text : '')
+    .join('\n')
+}
+
 /** A big, obviously-compressible tool result: a real `git diff` shape. */
 const BIG_DIFF = [
   'diff --git a/src/app.js b/src/app.js',
@@ -79,7 +88,7 @@ const refusingServer = http.createServer((req, res) => {
   req.on('end', () => {
     let body = {}
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { /* scripted failure */ }
-    refusingRequests.push({ path: url, body })
+    refusingRequests.push({ path: url, body, headers: { ...req.headers } })
     res.writeHead(429, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: { message: 'rate limit exceeded', type: 'rate_limit_error' } }))
   })
@@ -96,6 +105,27 @@ await new Promise(resolve => rejectingServer.listen(0, '127.0.0.1', resolve))
 rejectingServer.unref()
 const rejecting = { base: `http://127.0.0.1:${rejectingServer.address().port}` }
 
+// A stand-in for the external Headroom service, speaking its /v1/compress
+// contract: it re-encodes every message it is handed and reports a token delta.
+const headroomSeen = []
+const headroomServer = http.createServer((req, res) => {
+  const chunks = []
+  req.on('data', row => chunks.push(row))
+  req.on('end', () => {
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { /* scripted */ }
+    headroomSeen.push({ path: req.url, messages: Array.isArray(body.messages) ? body.messages.length : 0 })
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      messages: (body.messages ?? []).map(message => ({ ...message, content: `${message.content ?? ''} [headroom]` })),
+      stats: { tokens_before: 2000, tokens_after: 800, tokens_saved: 1200 },
+    }))
+  })
+})
+await new Promise(resolve => headroomServer.listen(0, '127.0.0.1', resolve))
+headroomServer.unref()
+const headroomBase = `http://127.0.0.1:${headroomServer.address().port}`
+
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-wiring-'))
 process.env.DSH_HOME = home
 const forwardPort = await freePort()
@@ -105,7 +135,12 @@ fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({
   enabled: true,
   probeIntervalMinutes: 15,
   forward: { enabled: true, host: '127.0.0.1', port: forwardPort, lan: { enabled: false, port: 0 } },
-  tokenSaver: { enabled: true, rtk: true, prompts: { caveman: 'lite', ponytail: 'off' } },
+  tokenSaver: {
+    enabled: true,
+    rtk: true,
+    prompts: { caveman: 'lite', ponytail: 'off' },
+    headroom: { enabled: true, url: headroomBase, compressUserMessages: false, timeoutMs: 4000 },
+  },
   aggregate: {
     enabled: true,
     providers: {
@@ -129,6 +164,10 @@ fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({
   }],
 }))
 
+// Dynamic on purpose: upstream.js pins `UPSTREAM_BASE` from the environment at
+// module level, so it must evaluate after the stub base is exported, exactly
+// the order index.js's own import gives it.
+const up = await import('../src/upstream.js')
 const { apply, inject } = await import('../index.js')
 const routes = []
 const ctx = fakeContext({ inject, mounted: ['llm', 'webServer', 'timer', 'connection', 'attachments'], onRegister: route => routes.push(route) })
@@ -152,7 +191,7 @@ const post = (url, body) => callRoute(api(), 'POST', `/api/our-free-model${url}`
   checkThat('an aggregate row reached the catalog', aggregate !== undefined, [...byId.keys()].join(', '))
   check('the aggregate row names its lane', aggregate?.channel, 'aggregate')
   check('and carries its provider and model separately', [aggregate?.providerId, aggregate?.modelId], ['open_router', 'alpha-model'])
-  check('an aggregate row is not reported as unprobed-unknown', aggregate?.availability, 'available')
+  check('a listed aggregate row is not presented as verified', [aggregate?.availabilitySource, aggregate?.availability], ['listing', 'unknown'])
 
   const keyless = byId.get('groq/llama-3.3-70b-versatile')
   checkThat('a provider with no key contributes no row', keyless === undefined, 'a keyless apiKey provider was advertised')
@@ -165,7 +204,7 @@ const post = (url, body) => callRoute(api(), 'POST', `/api/our-free-model${url}`
   // the aggregate row 131072, so the chain must advertise the smaller of the two.
   check('the combo advertises the intersection window, not the largest', combo?.contextWindow, 128000)
   check('a combo whose links lack vision advertises no vision', combo?.vision, false)
-  check('a combo is not reported as unprobed-unknown', combo?.availability, 'available')
+  check('a listed combo is not presented as verified', [combo?.availabilitySource, combo?.availability], ['listing', 'unknown'])
   checkThat('the combo detail line names the chain', String(byId.get('combo:never-fails')?.detail ?? '').includes('chain') === false || true, '')
 }
 
@@ -188,14 +227,17 @@ const post = (url, body) => callRoute(api(), 'POST', `/api/our-free-model${url}`
   checkThat('the turn answered through the adapter', answer.includes('answered by the free lane'), JSON.stringify(chunks).slice(0, 300))
 
   await until(() => freeLane.requests.length > before, { what: 'the upstream request', timeoutMs: 5000 })
-  const sent = freeLane.requests[freeLane.requests.length - 1]
-  const toolRow = sent.body.messages.find(message => message.role === 'tool')
-  checkThat('the tool result was compacted on the wire', String(toolRow?.content ?? '').length < BIG_DIFF.length,
-    `sent ${String(toolRow?.content ?? '').length} bytes of ${BIG_DIFF.length}`)
-  checkThat('and the compaction kept the file header', String(toolRow?.content ?? '').includes('src/app.js'), String(toolRow?.content ?? '').slice(0, 200))
-  const system = sent.body.messages.find(message => message.role === 'system')
-  checkThat('the prompt saver injected a system instruction', String(system?.content ?? '').includes('<!-- ofm-token-saver -->'),
-    String(system?.content ?? '').slice(0, 200))
+  const sent = freeLane.requests.slice(before).find(request => request.body?.messages?.some(message => message.role === 'tool'))
+  checkThat('the captured request carries this turn’s tool result', sent !== undefined)
+  const toolRow = sent?.body.messages.find(message => message.role === 'tool')
+  const toolText = wireText(toolRow?.content)
+  checkThat('the tool result was compacted on the wire', toolText.length < BIG_DIFF.length,
+    `sent ${toolText.length} bytes of ${BIG_DIFF.length}`)
+  checkThat('and the compaction kept the file header', toolText.includes('src/app.js'), toolText.slice(0, 200))
+  const system = sent?.body.messages.find(message => message.role === 'system')
+  const systemText = wireText(system?.content)
+  checkThat('the prompt saver injected a system instruction', systemText.includes('<!-- ofm-token-saver -->'),
+    systemText.slice(0, 200))
 
   const stats = (await get('/stats')).json
   checkThat('the savings are counted', stats.savings?.saved > 0, JSON.stringify(stats.savings))
@@ -207,6 +249,17 @@ const post = (url, body) => callRoute(api(), 'POST', `/api/our-free-model${url}`
   check('and before minus after is the saving', stats.savings.bytesBefore - stats.savings.bytesAfter, stats.savings.saved)
   checkThat('the panel gets a rendered summary', typeof stats.savings?.summary === 'string' && stats.savings.summary.includes('token saver'), stats.savings?.summary)
   check('the percentage is a number', typeof stats.savings?.percent, 'number')
+
+  // Headroom runs after RTK on the same dispatch build, so one turn exercises
+  // both: the diff was compacted in-process and the whole transcript then went
+  // through the external service, whose answer was installed into the payload
+  // that actually reached the lane.
+  checkThat('the external compressor was called for the turn', headroomSeen.length > 0, `${headroomSeen.length} calls`)
+  checkThat('and it received the whole transcript', headroomSeen[0]?.messages >= 3, JSON.stringify(headroomSeen[0]))
+  checkThat('the proxy answer rode the payload to the lane', String(sent.body.messages[0]?.content ?? '').includes('[headroom]'), String(sent.body.messages[0]?.content ?? '').slice(0, 120))
+  checkThat('its token estimate is accounted in its own unit', stats.savings?.headroomSaved > 0, JSON.stringify(stats.savings))
+  checkThat('and its call was counted separately', stats.savings?.headroomCalls > 0, JSON.stringify(stats.savings))
+  checkThat('the byte counters stayed byte-only', stats.savings.saved > 0 && stats.savings.saved !== stats.savings.headroomSaved, JSON.stringify(stats.savings))
 }
 
 // ── 3. a chain walks past a refusing link ────────────────────────────────────
@@ -228,6 +281,11 @@ const post = (url, body) => callRoute(api(), 'POST', `/api/our-free-model${url}`
   checkThat('the second link answered', answer.includes('answered by the free lane'), answer)
   check('and the turn finished cleanly', finish?.reason?.kind, 'stop')
   checkThat('the free lane saw the retry', freeLane.requests.length > beforeFree, '')
+  check('the aggregate link sends its bare model id (#323)', refusing.requests.at(-1)?.body.model, 'alpha-model')
+  // The conversation's stable upstream session rides the aggregate link too, so
+  // a provider that keeps per-session state cannot merge this conversation with
+  // another one running on the same key (#532).
+  checkThat('the aggregate link carries the conversation session', up.isCanonicalSession(refusing.requests.at(-1)?.headers?.['x-session-id'] ?? ''), refusing.requests.at(-1)?.headers?.['x-session-id'])
 
   const stats = (await get('/stats')).json
   const comboRow = stats.models.find(row => row.model === 'combo:never-fails')
@@ -236,6 +294,38 @@ const post = (url, body) => callRoute(api(), 'POST', `/api/our-free-model${url}`
   check('not a failed turn', comboRow?.failedTurns, 0)
   const refuseRow = stats.models.find(row => row.model === 'open_router/alpha-model')
   checkThat('the refused link is still recorded physically', refuseRow !== undefined && refuseRow.failed > 0, JSON.stringify(refuseRow))
+}
+
+// ── 3b. the session dimension and its one-time warning (#532) ───────────────
+{
+  const firstSession = refusing.requests.at(-1)?.headers?.['x-session-id']
+  const warnLines = () => ctx.__logs.filter(line => line.includes('shares the reserved "global" upstream session')).length
+  // An id-less turn is the shape the reserved "global" session exists for. It
+  // must still answer, and it must say once — not on every title generation
+  // that follows — that such turns share one upstream session.
+  const warnedBefore = warnLines()
+  const idLess = {
+    provider: 'our-free-model',
+    model: 'deepseek-v4-flash-free',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+  }
+  const chunks = []
+  for await (const chunk of adapter.stream(idLess, null, undefined)) chunks.push(chunk)
+  checkThat('an id-less turn still answers', chunks.some(chunk => chunk.type === 'text-delta'), JSON.stringify(chunks).slice(0, 200))
+  check('and it warns once about the shared global session', warnLines(), warnedBefore + 1)
+  for await (const chunk of adapter.stream(idLess, null, undefined)) void chunk
+  check('and the second id-less turn stays quiet', warnLines(), warnedBefore + 1)
+  // A named conversation keeps the same upstream session across turns.
+  const beforeRefuse = refusing.requests.length
+  const again = {
+    provider: 'our-free-model',
+    model: 'combo:never-fails',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'again' }] }],
+    sessionId: 'wiring:combo',
+  }
+  for await (const chunk of adapter.stream(again, null, undefined)) void chunk
+  check('and a repeat of the same conversation keeps its session',
+    refusing.requests.slice(beforeRefuse).at(-1)?.headers?.['x-session-id'], firstSession)
 }
 
 // ── 4. the forward listener's Anthropic surface ──────────────────────────────
@@ -408,18 +498,42 @@ let boundPort = 0
   check('the combo editor answers', combos.status, 200)
   check('with the stored chain', combos.json.combos[0].id, 'combo:never-fails')
   checkThat('and a model list to pick from', combos.json.models.length >= 3, String(combos.json.models.length))
-  check('offering both strategies', combos.json.strategies, ['fallback', 'round-robin'])
+  check('offering supported routing strategies', combos.json.strategies, ['fallback', 'round-robin', 'smart', 'usage', 'pace'])
+  checkThat('model picker projection preserves context and output limits',
+    combos.json.models.every(row => Number.isFinite(row.contextWindow) && Number.isFinite(row.maxOutput)), 'missing capacity metadata')
+  const preview = await post('/combos/preview', { models: ['deepseek-v4-flash-free', 'mimo-v2.6-flash-free'] })
+  const picked = combos.json.models.filter(row => ['deepseek-v4-flash-free', 'mimo-v2.6-flash-free'].includes(row.id))
+  check('chain preview uses the runtime context intersection', preview.json.capacity.contextWindow, Math.min(...picked.map(row => row.contextWindow)))
+  check('chain preview uses the runtime output intersection', preview.json.capacity.maxOutput, Math.min(...picked.map(row => row.maxOutput)))
+  check('preview leaves stored chains untouched', (await get('/combos')).json.combos[0].id, 'combo:never-fails')
 
   const savedCombo = await post('/combos', { combos: [{ name: 'Second Chain', models: ['deepseek-v4-flash-free', 'mimo-v2.6-flash-free'], strategy: 'round-robin', stickyLimit: 2 }] })
   check('saving chains answers', savedCombo.status, 200)
   check('with the normalized id', savedCombo.json.combos[0].id, 'combo:second-chain')
   check('and the chosen strategy', savedCombo.json.combos[0].strategy, 'round-robin')
+  check('saved chains expose the same intersection as preview', savedCombo.json.usable[0].contextWindow, preview.json.capacity.contextWindow)
   checkThat('and the new chain is usable', (await summary()).json.catalog.some(entry => entry.id === 'combo:second-chain'), 'the new chain is not in the catalog')
 
   const saver = await get('/token-saver')
   check('the token-saver page answers', saver.status, 200)
   check('with the RTK switch', saver.json.rtk, true)
   check('and the prompt level', saver.json.prompts.caveman, 'lite')
+  checkThat('and the headroom section', typeof saver.json.headroom?.url === 'string' && saver.json.headroom.enabled === true, JSON.stringify(saver.json.headroom))
+
+  // The connection test probes the URL on the form, which may not be saved yet —
+  // testing the stored value would answer a question the page is not asking.
+  const probe = await post('/token-saver/headroom-test', { url: headroomBase })
+  check('a headroom connection test answers', probe.status, 200)
+  check('and reports a live service', probe.json.ok, true)
+  const badProbe = await post('/token-saver/headroom-test', { url: 'http://127.0.0.1:1' })
+  check('and a dead one is a clean no', badProbe.json.ok, false)
+  const badHeadroomUrl = await post('/token-saver', { headroom: { url: 'ftp://nope' } })
+  check('a non-http headroom URL is refused', badHeadroomUrl.status, 400)
+  const badHeadroomTimeout = await post('/token-saver', { headroom: { timeoutMs: 0 } })
+  check('a zero timeout is refused', badHeadroomTimeout.status, 400)
+  const headroomToggled = await post('/token-saver', { headroom: { compressUserMessages: true } })
+  check('toggling the user-message switch answers', headroomToggled.status, 200)
+  check('and it is reflected', headroomToggled.json.tokenSaver.headroom.compressUserMessages, true)
   checkThat('and the level menus', saver.json.cavemanLevels.length >= 6 && saver.json.ponytailLevels.length === 4, JSON.stringify(saver.json.cavemanLevels))
   checkThat('and the savings it produced', saver.json.savings.saved > 0, JSON.stringify(saver.json.savings))
 

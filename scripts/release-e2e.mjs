@@ -74,6 +74,10 @@ const server = http.createServer((req, res) => {
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 server.unref()
+// Same reason as legacy-upgrade-test: Node's default 5s keep-alive timeout
+// closes the sockets a finished download leaves pooled while the checks
+// between downloads run, and the next request dies as ECONNRESET.
+server.keepAliveTimeout = 600_000
 const base = `http://127.0.0.1:${server.address().port}`
 
 function updaterFor(pkgDir, dataDir) {
@@ -135,7 +139,8 @@ await check('a CRLF working tree describes the same release', () => {
   const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-crlf-'))
   fs.cpSync(repo, path.join(copy, 'repo'), {
     recursive: true,
-    filter: source => !/[\\/](node_modules|\.git|\.verify)([\\/]|$)/.test(source),
+    // 排除构建缓存，避免把桌面 target、运行时和发布包带进换行测试。
+    filter: source => !/[\\/](node_modules|\.git|\.verify|target|resources|\.node-license-cache)([\\/]|$)/.test(source),
   })
   const root = path.join(copy, 'repo')
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
@@ -167,7 +172,7 @@ await check('a CRLF working tree describes the same release', () => {
 })
 
 await check('an older installed copy is offered this release', async () => {
-  const pkgDir = installedPackage(path.join(scratch, 'a', 'node_modules', 'dsh-our-free-model-fish'))
+  const pkgDir = installedPackage(path.join(scratch, 'a', 'node_modules', 'dsh-our-free-model'))
   const status = await updaterFor(pkgDir, path.join(scratch, 'a', 'dsh-home')).check()
   assert(status.available === true, `not offered: ${JSON.stringify(status)}`)
   assert(status.latest === manifest.version, `latest ${status.latest} != ${manifest.version}`)
@@ -175,7 +180,7 @@ await check('an older installed copy is offered this release', async () => {
 })
 
 await check('applying it installs every real file and the digests match', async () => {
-  const pkgDir = installedPackage(path.join(scratch, 'b', 'node_modules', 'dsh-our-free-model-fish'))
+  const pkgDir = installedPackage(path.join(scratch, 'b', 'node_modules', 'dsh-our-free-model'))
   const dataDir = path.join(scratch, 'b', 'dsh-home')
   await updaterFor(pkgDir, dataDir).apply({ version: manifest.version })
   const installed = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'))
@@ -198,7 +203,7 @@ await check('NEGATIVE CONTROL: a manifest that lies about one byte is refused', 
   const bad = JSON.parse(manifestRaw.toString('utf8'))
   bad.version = '9.9.9'
   bad.files[0] = { ...bad.files[0], size: bad.files[0].size + 1 }
-  const pkgDir = installedPackage(path.join(scratch, 'c', 'node_modules', 'dsh-our-free-model-fish'))
+  const pkgDir = installedPackage(path.join(scratch, 'c', 'node_modules', 'dsh-our-free-model'))
   const dataDir = path.join(scratch, 'c', 'dsh-home')
   tampered = Buffer.from(JSON.stringify(bad))
   let error
